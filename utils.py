@@ -10,7 +10,7 @@ from transformers.cache_utils import StaticCache, StaticLayer
 STATIC_CACHE_LEN = 1024
 
 _compiled_forwards: dict[int, Callable] = {}
-_static_caches: dict[int, StaticCache] = {}
+_static_caches: dict[tuple[int, int], StaticCache] = {}
 
 
 @torch.library.custom_op("specdec::fa4_attention_seqused", mutates_args=())
@@ -69,17 +69,20 @@ def compiled_forward(model: PreTrainedModel) -> Callable:
     return _compiled_forwards[id(model)]
 
 
-def static_cache(model: PreTrainedModel) -> StaticCache:
+def static_cache(
+    model: PreTrainedModel, max_cache_len: int = STATIC_CACHE_LEN
+) -> StaticCache:
     """Return the model's reusable, CUDA-graph-stable StaticCache."""
-    if id(model) not in _static_caches:
-        cache = StaticCache(config=model.config, max_cache_len=STATIC_CACHE_LEN)
+    key = (id(model), max_cache_len)
+    if key not in _static_caches:
+        cache = StaticCache(config=model.config, max_cache_len=max_cache_len)
         # Rewinding is only valid for append-only layers, not ring buffers.
         assert all(type(layer) is StaticLayer for layer in cache.layers)
-        _static_caches[id(model)] = cache
-        # Bind each attention layer to this model's cache metadata.
-        for layer in model.model.layers:
-            layer.self_attn._flex_cache = _static_caches[id(model)]
-    cache = _static_caches[id(model)]
+        _static_caches[key] = cache
+    cache = _static_caches[key]
+    # Bind each attention layer to this cache's live-length metadata.
+    for layer in model.model.layers:
+        layer.self_attn._flex_cache = cache
     cache.reset()
     return cache
 

@@ -30,6 +30,10 @@ def speculative_generate(
     gamma: int,
     on_tokens: Callable[[list[int]], None] | None = None,
     use_compile: bool = False,
+    on_prefill_done: Callable[[], None] | None = None,
+    on_acceptance: Callable[[int], None] | None = None,
+    max_steps: int | None = None,
+    static_cache_len: int = STATIC_CACHE_LEN,
 ) -> tuple[list[int], float]:
     """Greedy speculative decoding: the drafter proposes gamma tokens, the target
     verifies them in a single forward pass. Output is identical to greedy
@@ -40,8 +44,9 @@ def speculative_generate(
     seq = list(input_ids)
     prompt_len = len(input_ids)
     if use_compile:
-        assert prompt_len + max_new_tokens + gamma + 1 <= STATIC_CACHE_LEN
-        drafter_cache, target_cache = static_cache(drafter), static_cache(target)
+        assert prompt_len + max_new_tokens + gamma + 1 <= static_cache_len
+        drafter_cache = static_cache(drafter, static_cache_len)
+        target_cache = static_cache(target, static_cache_len)
         drafter_fwd, target_fwd = compiled_forward(drafter), compiled_forward(target)
     else:
         drafter_cache, target_cache = DynamicCache(), DynamicCache()
@@ -61,9 +66,14 @@ def speculative_generate(
     # with a small input for both models.
     forward(drafter.forward, drafter_cache, seq[:-1])
     forward(target.forward, target_cache, seq[:-1])
+    if on_prefill_done is not None:
+        on_prefill_done()
     drafter_len = target_len = prompt_len - 1
+    steps = 0
 
-    while len(seq) - prompt_len < max_new_tokens:
+    while len(seq) - prompt_len < max_new_tokens and (
+        max_steps is None or steps < max_steps
+    ):
         # The drafter proposes gamma tokens autoregressively.
         draft_tokens: list[int] = []
         for _ in range(gamma):
@@ -85,6 +95,9 @@ def speculative_generate(
             n_accepted < gamma and draft_tokens[n_accepted] == target_preds[n_accepted]
         ):
             n_accepted += 1
+        if on_acceptance is not None:
+            on_acceptance(n_accepted)
+        steps += 1
         drafts_accepted += n_accepted
         new_tokens = draft_tokens[:n_accepted] + [target_preds[n_accepted]]
 

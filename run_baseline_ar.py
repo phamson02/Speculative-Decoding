@@ -28,6 +28,7 @@ def autoregressive_generate(
     max_new_tokens: int,
     on_token: Callable[[int], None] | None = None,
     use_compile: bool = False,
+    on_prefill_done: Callable[[], None] | None = None,
 ) -> list[int]:
     """Greedy autoregressive decoding with KV cache. Returns generated token ids."""
     device = model.device
@@ -46,6 +47,8 @@ def autoregressive_generate(
         past_key_values=cache,
         use_cache=True,
     )
+    if on_prefill_done is not None:
+        on_prefill_done()
 
     generated = []
     while True:

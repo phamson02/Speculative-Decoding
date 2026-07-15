@@ -51,6 +51,12 @@ def measure_decode_latency(
     for _ in range(warmup):  # Compiled mode records its CUDA graph here.
         forward(input_ids=token, past_key_values=cache, use_cache=True)
 
+    # Graph capture can execute the forward more than once and every warmup
+    # appends to the cache. Restore the requested context before timing.
+    torch.cuda.synchronize()
+    cache.reset()
+    model(input_ids=prompt, past_key_values=cache, use_cache=True, logits_to_keep=1)
+
     torch.cuda.synchronize()
     start = time.perf_counter()
     for _ in range(iters):
