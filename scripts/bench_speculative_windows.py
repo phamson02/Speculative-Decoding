@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from run_baseline_ar import autoregressive_generate
 from run_spec_decode import speculative_generate
+from utils import stop_token
 
 
 def timed_generate(fn):
@@ -52,6 +53,10 @@ def main():
     if not args.full_dataset:
         dataset = dataset.select(range(min(args.num_prompts, len(dataset))))
     prompts = [tokenizer(sample["prompt"])["input_ids"] for sample in dataset]
+    # Raw completion stubs end with <|endoftext|>, never with the chat
+    # tokenizer's <|im_end|>; stopping on the wrong one lets every prompt run
+    # to the token budget and measures the model's repetition loop instead.
+    stop_token_id = stop_token(tokenizer, args.stop_token)
     rows = []
 
     for mode in args.modes:
@@ -68,7 +73,7 @@ def main():
                 lambda start_timer, ids=input_ids: autoregressive_generate(
                     target,
                     ids,
-                    tokenizer.eos_token_id,
+                    stop_token_id,
                     args.max_new_tokens,
                     use_compile=use_compile,
                     on_prefill_done=start_timer,
@@ -114,7 +119,7 @@ def main():
                         drafter,
                         target,
                         ids,
-                        tokenizer.eos_token_id,
+                        stop_token_id,
                         args.max_new_tokens,
                         gamma,
                         use_compile=use_compile,
@@ -186,6 +191,11 @@ if __name__ == "__main__":
         help="Run the entire HumanEval test split.",
     )
     parser.add_argument("--max-new-tokens", type=int, default=512)
+    parser.add_argument(
+        "--stop-token",
+        default="<|endoftext|>",
+        help="Token that ends a completion (empty: the tokenizer's eos token).",
+    )
     parser.add_argument("--output", default="benchmarks/speculative_windows.csv")
     args = parser.parse_args()
     main()

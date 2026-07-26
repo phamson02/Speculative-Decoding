@@ -87,6 +87,20 @@ def static_cache(
     return cache
 
 
+def stop_token(tokenizer: PreTrainedTokenizerBase, token: str | None) -> int:
+    """Resolve the token id generation should stop at. Raw completion prompts
+    such as the HumanEval stubs end with <|endoftext|>, while chat-formatted
+    prompts end with the tokenizer's own eos token; stopping on the wrong one
+    lets generation run to the token budget through the model's repetition
+    loop. Passing an empty token falls back to the tokenizer's eos token."""
+    if not token:
+        return tokenizer.eos_token_id
+    token_id = tokenizer.convert_tokens_to_ids(token)
+    if token_id is None:
+        raise ValueError(f"{token!r} is not a token of this tokenizer")
+    return token_id
+
+
 def extract_last_number(text: str) -> str | None:
     """Extract the last number in a text, used to score gsm8k answers."""
     numbers = re.findall(r"-?\d+\.?\d*", text.replace(",", ""))

@@ -1,3 +1,9 @@
+pacer/codealpaca_acceptance_features
+pacer/codealpaca_acceptance_dataset
+pacer/experiments/
+benchmarks/verifier_capacity_*/*.log
+benchmarks/verifier_capacity_*/*.pt
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
