@@ -15,6 +15,7 @@ from transformers.cache_utils import DynamicCache
 
 from pacer.acceptance_model import DraftBlockAcceptanceModel
 from pacer.runtime import (
+    block_aligned_horizon,
     compiled_drafter_step,
     drafter_hidden_step,
     load_verifier,
@@ -330,6 +331,8 @@ def warmup_compile(
         for window in range(block_size, max_window + 1, block_size):
             tokens = torch.tensor([list(range(window + 1))], device=target.device)
             for _ in range(2):
+                for layer in cache.layers:
+                    layer.cumulative_length.fill_(len(ids))
                 target_fwd(input_ids=tokens, past_key_values=cache, use_cache=True)
 
 
@@ -451,16 +454,15 @@ def main() -> None:
             f"Verifier was trained for {checkpoint['draft_model']}, "
             f"not {args.draft_model}"
         )
-    if not 0 < args.max_window <= checkpoint["max_gamma"]:
-        raise ValueError(
-            f"--max-window must be in [1, {checkpoint['max_gamma']}] "
-            "(the verifier's trained max_gamma)"
-        )
+    draft_horizon = block_aligned_horizon(
+        checkpoint["max_gamma"], args.block_size
+    )
 
     print(
         f"Running on {device} with target {args.target_model}, "
         f"drafter {args.draft_model}, block={args.block_size}, "
-        f"t0={args.threshold}, rho={args.rho}, max_window={args.max_window}"
+        f"t0={args.threshold}, rho={args.rho}, "
+        f"max_gamma={checkpoint['max_gamma']}"
     )
     if args.compile:
         print("Compiling decode steps (one-time warmup, can take a few minutes)...")
@@ -474,7 +476,7 @@ def main() -> None:
             args.block_size,
             args.threshold,
             args.rho,
-            args.max_window,
+            draft_horizon,
         )
         print(f"Compiled in {time.perf_counter() - start:.1f}s")
 
@@ -489,7 +491,7 @@ def main() -> None:
             args.block_size,
             args.threshold,
             args.rho,
-            args.max_window,
+            draft_horizon,
             use_compile=args.compile,
         )
     else:
@@ -505,7 +507,7 @@ def main() -> None:
             args.block_size,
             args.threshold,
             args.rho,
-            args.max_window,
+            draft_horizon,
             stream=True,
             use_compile=args.compile,
         )
@@ -537,7 +539,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--verifier",
         type=str,
-        default="pacer/acceptance_verifier.pt",
+        default="pacer/experiments/verifiers/layer1/best.pt",
         help="Path to the trained acceptance verifier checkpoint.",
     )
     parser.add_argument(
@@ -546,24 +548,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--threshold",
         type=float,
-        default=0.25,
-        help="Initial block acceptance threshold t0; drafting stops when the "
-        "mean predicted acceptance of a block falls to or below it. The paper "
-        "uses 0.60-0.70, but the current checkpoint's probabilities run low.",
+        default=0.65,
+        help="Initial block acceptance threshold t0.",
     )
     parser.add_argument(
         "--rho",
         type=float,
-        default=1.03,
+        default=1.04,
         help="Threshold growth factor applied after each accepted block; "
         "larger values constrain long windows.",
-    )
-    parser.add_argument(
-        "--max-window",
-        type=int,
-        default=16,
-        help="Hard cap on drafted tokens per target verification; in compiled "
-        "mode the target verify forward is padded to this length.",
     )
     input_group = parser.add_mutually_exclusive_group(required=False)
     input_group.add_argument(

@@ -45,7 +45,7 @@ def panel_a(ax, steps, gamma, num_steps, ymax):
         fontsize=8.5,
         color="#555555",
         zorder=4,
-        bbox=dict(facecolor="white", edgecolor="none", pad=1),
+        bbox={"facecolor": "white", "edgecolor": "none", "pad": 1},
     )
     ax.set_xlim(-1, len(values))
     ax.set_xlabel("Decoding step")

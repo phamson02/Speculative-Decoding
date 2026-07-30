@@ -31,7 +31,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from pacer.runtime import load_verifier
+from pacer.runtime import block_aligned_horizon, load_verifier
 from run_baseline_ar import autoregressive_generate
 from run_oracle_spec import drafter_match_table, oracle_generate, warmup_compile
 from run_pacer_lite import pacer_generate
@@ -135,7 +135,12 @@ def run_ar(drafter, target, tokenizer, prompts, args):
 def run_pacer(drafter, target, tokenizer, prompts, args):
     """PACER-lite: the trained verifier chooses every window for real."""
     stop_token_id = stop_token(tokenizer, args.stop_token)
-    verifier = load_checked_verifier(drafter, args.verifier, args.pacer_max_window)
+    verifier, checkpoint = load_verifier(
+        args.verifier, drafter, "flex_fa4"
+    )
+    draft_horizon = block_aligned_horizon(
+        checkpoint["max_gamma"], args.block_size
+    )
     pacer_warmup_compile(
         drafter,
         target,
@@ -145,7 +150,7 @@ def run_pacer(drafter, target, tokenizer, prompts, args):
         args.block_size,
         args.threshold,
         args.rho,
-        args.pacer_max_window,
+        draft_horizon,
     )
 
     torch.cuda.reset_peak_memory_stats()
@@ -162,7 +167,7 @@ def run_pacer(drafter, target, tokenizer, prompts, args):
                 args.block_size,
                 args.threshold,
                 args.rho,
-                args.pacer_max_window,
+                draft_horizon,
                 use_compile=True,
                 on_prefill_done=start_timer,
             )
@@ -223,7 +228,7 @@ def run_fixed(drafter, target, tokenizer, prompts, args):
     for task_id, input_ids in tqdm(prompts, desc=f"fixed gamma={args.gamma}"):
         accepted: list[int] = []
         (output, _), elapsed = timed_generate(
-            lambda start_timer, ids=input_ids: speculative_generate(
+            lambda start_timer, ids=input_ids, accepted=accepted: speculative_generate(
                 drafter,
                 target,
                 ids,
@@ -305,7 +310,10 @@ def run_oracle(drafter, target, tokenizer, prompts, args):
         trace = oracle_step_trace(match_lengths, len(reference))
 
         (output, stats), elapsed = timed_generate(
-            lambda start_timer, ids=input_ids: oracle_generate(
+            lambda start_timer,
+            ids=input_ids,
+            reference=reference,
+            match_lengths=match_lengths: oracle_generate(
                 drafter,
                 target,
                 ids,
@@ -372,7 +380,13 @@ def main() -> None:
         for sample in dataset
     ]
     longest = max(len(input_ids) for _, input_ids in prompts)
-    window = args.pacer_max_window if args.config == "pacer" else args.max_window
+    if args.config == "pacer":
+        checkpoint = torch.load(args.verifier, map_location="cpu", weights_only=True)
+        window = block_aligned_horizon(
+            checkpoint["max_gamma"], args.block_size
+        )
+    else:
+        window = args.max_window
     span = longest + args.max_new_tokens + window + 1
     assert span <= STATIC_CACHE_LEN, (
         f"{span} tokens exceed the static cache capacity {STATIC_CACHE_LEN}"
@@ -435,23 +449,17 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--verifier",
-        default="pacer/experiments/verifier_capacity_20260719/layer1/best.pt",
+        default="pacer/experiments/verifiers/layer1/best.pt",
         help="Acceptance verifier checkpoint (config=pacer, oracle-charged).",
     )
     parser.add_argument(
         "--threshold",
         type=float,
-        default=0.70,
+        default=0.65,
         help="PACER's initial block acceptance threshold t0.",
     )
     parser.add_argument(
-        "--rho", type=float, default=1.00, help="PACER's threshold growth factor."
-    )
-    parser.add_argument(
-        "--pacer-max-window",
-        type=int,
-        default=16,
-        help="Cap on PACER's window; its compiled verify shape is padded to it.",
+        "--rho", type=float, default=1.04, help="PACER's threshold growth factor."
     )
     parser.add_argument(
         "--max-window",
@@ -475,10 +483,10 @@ if __name__ == "__main__":
         help="Token that ends a completion (empty: the tokenizer's eos token).",
     )
     parser.add_argument(
-        "--summary-csv", default="benchmarks/fig2_humaneval/fig2_configs.csv"
+        "--summary-csv", default="benchmarks/configs_humaneval/configs.csv"
     )
     parser.add_argument(
-        "--steps-csv", default="benchmarks/fig2_humaneval/fig2_steps.csv"
+        "--steps-csv", default="benchmarks/configs_humaneval/steps.csv"
     )
     args = parser.parse_args()
     main()

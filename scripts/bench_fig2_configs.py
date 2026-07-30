@@ -98,7 +98,7 @@ def run_fixed(drafter, target, tokenizer, prompts, args):
     for task_id, input_ids in tqdm(prompts, desc=f"fixed gamma={args.gamma}"):
         accepted: list[int] = []
         (output, _), elapsed = timed_generate(
-            lambda start_timer, ids=input_ids: speculative_generate(
+            lambda start_timer, ids=input_ids, accepted=accepted: speculative_generate(
                 drafter,
                 target,
                 ids,
@@ -165,7 +165,10 @@ def run_oracle(drafter, target, tokenizer, prompts, args):
         trace = oracle_step_trace(match_lengths, len(reference))
 
         (output, stats), elapsed = timed_generate(
-            lambda start_timer, ids=input_ids: oracle_generate(
+            lambda start_timer,
+            ids=input_ids,
+            reference=reference,
+            match_lengths=match_lengths: oracle_generate(
                 drafter,
                 target,
                 ids,

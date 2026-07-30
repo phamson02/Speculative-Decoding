@@ -13,7 +13,6 @@ from transformers.models.qwen2.modeling_qwen2 import (
     Qwen2RotaryEmbedding,
 )
 
-
 AttentionMask = torch.Tensor | BlockMask | None
 
 

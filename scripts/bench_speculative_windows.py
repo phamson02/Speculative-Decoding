@@ -70,7 +70,10 @@ def main():
         baseline_seconds = 0.0
         for input_ids in tqdm(prompts, desc=f"{mode} baseline"):
             output, elapsed = timed_generate(
-                lambda start_timer, ids=input_ids: autoregressive_generate(
+                lambda start_timer,
+                ids=input_ids,
+                target=target,
+                use_compile=use_compile: autoregressive_generate(
                     target,
                     ids,
                     stop_token_id,
@@ -115,7 +118,12 @@ def main():
             acceptance_rates = []
             for input_ids in tqdm(prompts, desc=f"{mode} gamma={gamma}"):
                 (output, acceptance), elapsed = timed_generate(
-                    lambda start_timer, ids=input_ids: speculative_generate(
+                    lambda start_timer,
+                    ids=input_ids,
+                    drafter=drafter,
+                    target=target,
+                    gamma=gamma,
+                    use_compile=use_compile: speculative_generate(
                         drafter,
                         target,
                         ids,
@@ -160,7 +168,7 @@ def main():
         acceptance = row["acceptance_rate"]
         acceptance_text = "-" if acceptance == "" else f"{acceptance:.3f}"
         print(
-            f"{row['mode']:10} {str(row['gamma']):>8} "
+            f"{row['mode']:10} {row['gamma']!s:>8} "
             f"{row['tokens_per_second']:10.2f} {row['speedup']:8.2f}x "
             f"{acceptance_text:>9}"
         )

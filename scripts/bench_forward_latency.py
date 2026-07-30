@@ -23,7 +23,7 @@ import argparse
 import gc
 import sys
 import time
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -120,7 +120,7 @@ def main() -> None:
             row = pd.DataFrame(
                 [
                     {
-                        "date": date.today(),
+                        "date": datetime.now().astimezone().date(),
                         "model": args.label,
                         "mode": mode,
                         "batch_size": batch_size,

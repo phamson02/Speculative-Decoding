@@ -9,10 +9,21 @@ from transformers.cache_utils import Cache, StaticCache
 
 from pacer.acceptance_model import DraftBlockAcceptanceModel
 
-
 _compiled_drafter_steps: dict[int, Callable] = {}
 _compiled_verifier_steps: dict[int, Callable] = {}
 _verifier_caches: dict[tuple[int, int], StaticCache] = {}
+
+
+def block_aligned_horizon(max_gamma: int, block_size: int) -> int:
+    """Largest whole-block draft horizon supported by a verifier checkpoint."""
+    if max_gamma < 1 or block_size < 1:
+        raise ValueError("max_gamma and block_size must be positive")
+    horizon = max_gamma // block_size * block_size
+    if horizon == 0:
+        raise ValueError(
+            f"block size {block_size} exceeds checkpoint max_gamma {max_gamma}"
+        )
+    return horizon
 
 
 def drafter_hidden_step(drafter: PreTrainedModel) -> Callable:
@@ -157,8 +168,6 @@ def load_verifier(
     if num_layers == 1 and any(key.startswith("decoder_layer.") for key in model_state):
         model_state = {
             key.replace("decoder_layer.", "decoder_layers.0.", 1): value
-            if key.startswith("decoder_layer.")
-            else value
             for key, value in model_state.items()
         }
     verifier.load_state_dict(model_state)

@@ -53,8 +53,10 @@ def main() -> None:
     baseline = totals["ar"]["tokens_per_second"]
 
     lines = [
-        "| Configuration | Tokens/s | Speedup | Accept. length | Draft fwd | "
-        "Target fwd | Verifier fwd | Peak MiB |",
+        (
+            "| Configuration | Tokens/s | Speedup | Accept. length | Draft fwd | "
+            "Target fwd | Verifier fwd | Peak MiB |"
+        ),
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for config in present:
@@ -73,9 +75,11 @@ def main() -> None:
         charged = totals["oracle-charged"]["tokens_per_second"]
         lines += [
             "",
-            f"Verifier overhead (charged vs free oracle, identical decisions): "
-            f"{free - charged:.1f} tok/s, {(free - charged) / free:.1%} of free-oracle "
-            f"throughput.",
+            (
+                f"Verifier overhead (charged vs free oracle, identical decisions): "
+                f"{free - charged:.1f} tok/s, "
+                f"{(free - charged) / free:.1%} of free-oracle throughput."
+            ),
         ]
         if "pacer" in totals:
             pacer = totals["pacer"]["tokens_per_second"]

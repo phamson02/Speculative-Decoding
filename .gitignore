@@ -1,4 +1,3 @@
-pacer/codealpaca_acceptance_features
 pacer/codealpaca_acceptance_dataset
 pacer/experiments/
 benchmarks/verifier_capacity_*/*.log

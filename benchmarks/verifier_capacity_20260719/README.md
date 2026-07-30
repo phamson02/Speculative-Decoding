@@ -75,12 +75,21 @@ throughput improvement, but it does not satisfy an exact-token promotion gate.
 
 ## Commands
 
+Reproduce all three training runs:
+
+```bash
+scripts/train_verifiers.sh
+```
+
+Set `OUT` to train alongside existing checkpoints, for example
+`OUT=pacer/experiments/verifiers_reproduced scripts/train_verifiers.sh`.
+
 Training one capacity:
 
 ```bash
 .venv/bin/python -m pacer.train_acceptance_model \
   --num-layers 1 --epochs 5 \
-  --output pacer/experiments/verifier_capacity_20260719/layer1/best.pt
+  --output pacer/experiments/verifiers/layer1/best.pt
 ```
 
 Real PACER and charged-oracle examples:
@@ -89,14 +98,14 @@ Real PACER and charged-oracle examples:
 .venv/bin/python run_pacer_lite.py \
   --compile --dataset gsm8k --num-prompts 20 --max-new-tokens 512 \
   --block-size 4 --max-window 16 --threshold 0.70 --rho 1.00 \
-  --verifier pacer/experiments/verifier_capacity_20260719/layer1/best.pt
+  --verifier pacer/experiments/verifiers/layer1/best.pt
 
 .venv/bin/python run_oracle_spec.py \
   --compile --dataset gsm8k --num-prompts 20 --max-new-tokens 512 \
   --block-size 4 --max-window 16 \
-  --verifier pacer/experiments/verifier_capacity_20260719/layer1/best.pt
+  --verifier pacer/experiments/verifiers/layer1/best.pt
 ```
 
 Full raw logs, per-epoch metrics, selected checkpoints, and token-ID comparison
 artifacts remain in this directory and under
-`pacer/experiments/verifier_capacity_20260719/` locally.
+`pacer/experiments/verifiers/` locally.

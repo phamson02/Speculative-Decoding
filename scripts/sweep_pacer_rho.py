@@ -1,4 +1,4 @@
-"""Sweep PACER's threshold growth factor rho on HumanEval.
+"""Sweep PACER's threshold growth factor rho on HumanEval or GSM8K.
 
 rho scales the block acceptance threshold after every accepted block, so it
 trades draft forwards against target verifications: rho = 1.00 leaves the
@@ -10,7 +10,8 @@ different CUDA-graph state. Each value is measured once per pass, and the
 passes run in opposite orders, so drift over the session shows up as a
 disagreement between passes rather than as a trend across rho.
 
-    python scripts/sweep_pacer_rho.py --rhos 1.00 1.01 1.02 --passes 2
+    python scripts/sweep_pacer_rho.py --dataset humaneval --full-dataset --passes 1
+    python scripts/sweep_pacer_rho.py --dataset gsm8k --full-dataset --passes 1
 """
 
 import argparse
@@ -25,15 +26,22 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bench_configs import append_csv, load_checked_verifier, peak_mib, timed_generate
+from bench_configs import append_csv, peak_mib, timed_generate
+from torch._dynamo.utils import counters
+
+from pacer.runtime import block_aligned_horizon, load_verifier
 from run_pacer_lite import pacer_generate
 from run_pacer_lite import warmup_compile as pacer_warmup_compile
 from utils import STATIC_CACHE_LEN, stop_token
 
+MAX_TIMED_ATTEMPTS = 3
+
 FIELDS = [
     "pass",
+    "block_size",
     "rho",
     "threshold",
+    "model_horizon",
     "task_id",
     "num_tokens",
     "decode_seconds",
@@ -44,6 +52,25 @@ FIELDS = [
     "mean_acceptance",
     "peak_alloc_mib",
 ]
+
+
+def timed_without_compile(fn, task_id):
+    """Discard and retry an attempt if Dynamo compiles inside its timing."""
+    for attempt in range(1, MAX_TIMED_ATTEMPTS + 1):
+        compiled_before = counters["frames"]["total"]
+        torch.cuda.reset_peak_memory_stats()
+        result, elapsed = timed_generate(fn)
+        compiled = counters["frames"]["total"] - compiled_before
+        if not compiled:
+            return result, elapsed, peak_mib()
+        tqdm.write(
+            f"{task_id}: discarded timed attempt {attempt} after "
+            f"{compiled} frame(s) compiled"
+        )
+    raise RuntimeError(
+        f"{task_id}: compilation did not stabilize after "
+        f"{MAX_TIMED_ATTEMPTS} timed attempts"
+    )
 
 
 def run_one(drafter, target, verifier, prompts, stop_token_id, rho, index, args):
@@ -66,7 +93,7 @@ def run_one(drafter, target, verifier, prompts, stop_token_id, rho, index, args)
 
     rows = []
     for task_id, input_ids in tqdm(prompts, desc=f"pass {index} rho={rho:.2f}"):
-        (output, stats), elapsed = timed_generate(
+        (output, stats), elapsed, peak = timed_without_compile(
             lambda start_timer, ids=input_ids: pacer_generate(
                 drafter,
                 target,
@@ -80,13 +107,16 @@ def run_one(drafter, target, verifier, prompts, stop_token_id, rho, index, args)
                 args.max_window,
                 use_compile=True,
                 on_prefill_done=start_timer,
-            )
+            ),
+            task_id,
         )
         rows.append(
             {
                 "pass": index,
+                "block_size": args.block_size,
                 "rho": rho,
                 "threshold": args.threshold,
+                "model_horizon": args.model_horizon,
                 "task_id": task_id,
                 "num_tokens": len(output),
                 "decode_seconds": elapsed,
@@ -95,7 +125,7 @@ def run_one(drafter, target, verifier, prompts, stop_token_id, rho, index, args)
                 "target_forwards": stats["target_calls"],
                 "verifier_forwards": stats["verifier_calls"],
                 "mean_acceptance": stats["mean_accepted"],
-                "peak_alloc_mib": peak_mib(),
+                "peak_alloc_mib": peak,
             }
         )
     return rows
@@ -114,20 +144,35 @@ def summarise(rows: list[dict]) -> dict[float, dict[int, float]]:
     return out
 
 
+def load_prompts(tokenizer, dataset_name, full_dataset, num_prompts):
+    """Load raw HumanEval stubs or chat-formatted GSM8K questions."""
+    if dataset_name == "humaneval":
+        dataset = load_dataset("openai/openai_humaneval", split="test")
+        make_prompt = lambda sample: tokenizer(sample["prompt"])["input_ids"]
+        task_id = lambda index, sample: sample["task_id"]
+    else:
+        dataset = load_dataset("openai/gsm8k", "main", split="test")
+        make_prompt = lambda sample: tokenizer.apply_chat_template(
+            [{"role": "user", "content": sample["question"]}],
+            add_generation_prompt=True,
+        )["input_ids"]
+        task_id = lambda index, sample: f"GSM8K/{index}"
+
+    if not full_dataset:
+        dataset = dataset.select(range(min(num_prompts, len(dataset))))
+    return [
+        (task_id(index, sample), make_prompt(sample))
+        for index, sample in enumerate(dataset)
+    ]
+
+
 def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.target_model)
-    dataset = load_dataset("openai/openai_humaneval", split="test")
-    if not args.full_dataset:
-        dataset = dataset.select(range(min(args.num_prompts, len(dataset))))
-    prompts = [
-        (sample["task_id"], tokenizer(sample["prompt"])["input_ids"])
-        for sample in dataset
-    ]
-    span = (
-        max(len(ids) for _, ids in prompts) + args.max_new_tokens + args.max_window + 1
-    )
-    assert span <= STATIC_CACHE_LEN, (
-        f"{span} tokens exceed the static cache capacity {STATIC_CACHE_LEN}"
+    prompts = load_prompts(
+        tokenizer,
+        args.dataset,
+        args.full_dataset,
+        args.num_prompts,
     )
     stop_token_id = stop_token(tokenizer, args.stop_token)
 
@@ -140,7 +185,20 @@ def main() -> None:
     )
     target.eval()
     drafter.eval()
-    verifier = load_checked_verifier(drafter, args.verifier, args.max_window)
+    verifier, checkpoint = load_verifier(args.verifier, drafter, "flex_fa4")
+    args.model_horizon = block_aligned_horizon(
+        checkpoint["max_gamma"], args.block_size
+    )
+    args.max_window = args.model_horizon
+    span = (
+        max(len(ids) for _, ids in prompts)
+        + args.max_new_tokens
+        + args.model_horizon
+        + 1
+    )
+    assert span <= STATIC_CACHE_LEN, (
+        f"{span} tokens exceed the static cache capacity {STATIC_CACHE_LEN}"
+    )
 
     print("Compiling decode graphs...")
     pacer_warmup_compile(
@@ -172,7 +230,10 @@ def main() -> None:
     table = summarise(rows)
     passes = sorted({row["pass"] for row in rows})
     header = "  ".join(f"pass {index:>1}" for index in passes)
-    print(f"\nt0={args.threshold}, cap {args.max_window}, {len(prompts)} prompts")
+    print(
+        f"\nb={args.block_size}, t0={args.threshold}, "
+        f"model horizon {args.model_horizon}, {len(prompts)} prompts"
+    )
     print(f"{'rho':>6}  {header}    mean")
     for rho in sorted(table):
         per_pass = table[rho]
@@ -192,7 +253,7 @@ if __name__ == "__main__":
     parser.add_argument("--target-model", default="Qwen/Qwen2.5-3B-Instruct")
     parser.add_argument(
         "--verifier",
-        default="pacer/experiments/verifier_capacity_20260719/layer1/best.pt",
+        default="pacer/experiments/verifiers/layer1/best.pt",
     )
     parser.add_argument(
         "--rhos",
@@ -200,9 +261,11 @@ if __name__ == "__main__":
         type=float,
         default=[1.00, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 1.07, 1.08, 1.09],
     )
-    parser.add_argument("--threshold", type=float, default=0.70)
-    parser.add_argument("--max-window", type=int, default=16)
+    parser.add_argument("--threshold", type=float, default=0.65)
     parser.add_argument("--block-size", type=int, default=4)
+    parser.add_argument(
+        "--dataset", choices=["humaneval", "gsm8k"], default="humaneval"
+    )
     parser.add_argument(
         "--passes",
         type=int,
@@ -220,8 +283,8 @@ if __name__ == "__main__":
     dataset_group.add_argument("--full-dataset", action="store_true")
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--stop-token", default="<|endoftext|>")
-    parser.add_argument(
-        "--output", default="benchmarks/pacer_rho_sweep_20260726/rho_sweep.csv"
-    )
+    parser.add_argument("--output")
     args = parser.parse_args()
+    if args.output is None:
+        args.output = f"benchmarks/pacer_rho_sweep/{args.dataset}/rho_sweep.csv"
     main()

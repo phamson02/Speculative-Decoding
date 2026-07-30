@@ -1,0 +1,146 @@
+{
+  "checkpoint": "pacer/experiments/verifiers/layer1/best.pt",
+  "data_split": "validation",
+  "policies": {
+    "1": {
+      "block_size": 1,
+      "max_gamma": 50,
+      "model_horizon": 50,
+      "eligible_branches": 33644,
+      "total_branches": 43002,
+      "selection": "minimum window MAE, then exact rate and excess",
+      "best": {
+        "threshold": 0.4,
+        "rho": 1.02,
+        "mean_absolute_window_error": 5.50178337097168,
+        "mean_early_tokens": 3.3106348514556885,
+        "mean_excess_tokens": 2.191148519515991,
+        "exact_window_rate": 0.0775175392627716,
+        "mean_predicted_window": 8.058345794677734,
+        "mean_oracle_window": 9.17783260345459,
+        "last_block_threshold": 1.0555237531661987,
+        "guaranteed_max_window": 48
+      }
+    },
+    "2": {
+      "block_size": 2,
+      "max_gamma": 50,
+      "model_horizon": 50,
+      "eligible_branches": 33644,
+      "total_branches": 43002,
+      "selection": "minimum window MAE, then exact rate and excess",
+      "best": {
+        "threshold": 0.5,
+        "rho": 1.03,
+        "mean_absolute_window_error": 5.280941486358643,
+        "mean_early_tokens": 3.3745689392089844,
+        "mean_excess_tokens": 1.9063726663589478,
+        "exact_window_rate": 0.2036321461200714,
+        "mean_predicted_window": 8.319997787475586,
+        "mean_oracle_window": 9.788193702697754,
+        "last_block_threshold": 1.016396403312683,
+        "guaranteed_max_window": 50
+      }
+    },
+    "3": {
+      "block_size": 3,
+      "max_gamma": 50,
+      "model_horizon": 48,
+      "eligible_branches": 33913,
+      "total_branches": 43002,
+      "selection": "minimum window MAE, then exact rate and excess",
+      "best": {
+        "threshold": 0.65,
+        "rho": 1.03,
+        "mean_absolute_window_error": 4.998879432678223,
+        "mean_early_tokens": 3.947070360183716,
+        "mean_excess_tokens": 1.0518090724945068,
+        "exact_window_rate": 0.40957745909690857,
+        "mean_predicted_window": 7.412820816040039,
+        "mean_oracle_window": 10.308082580566406,
+        "last_block_threshold": 1.0126782655715942,
+        "guaranteed_max_window": 48
+      }
+    },
+    "4": {
+      "block_size": 4,
+      "max_gamma": 50,
+      "model_horizon": 48,
+      "eligible_branches": 33913,
+      "total_branches": 43002,
+      "selection": "minimum window MAE, then exact rate and excess",
+      "best": {
+        "threshold": 0.65,
+        "rho": 1.04,
+        "mean_absolute_window_error": 4.812314033508301,
+        "mean_early_tokens": 3.6922714710235596,
+        "mean_excess_tokens": 1.1200424432754517,
+        "exact_window_rate": 0.48765960335731506,
+        "mean_predicted_window": 8.386282920837402,
+        "mean_oracle_window": 10.958511352539062,
+        "last_block_threshold": 1.0006446838378906,
+        "guaranteed_max_window": 48
+      }
+    },
+    "5": {
+      "block_size": 5,
+      "max_gamma": 50,
+      "model_horizon": 50,
+      "eligible_branches": 33644,
+      "total_branches": 43002,
+      "selection": "minimum window MAE, then exact rate and excess",
+      "best": {
+        "threshold": 0.65,
+        "rho": 1.05,
+        "mean_absolute_window_error": 4.742599010467529,
+        "mean_early_tokens": 3.566906452178955,
+        "mean_excess_tokens": 1.1756925582885742,
+        "exact_window_rate": 0.5439008474349976,
+        "mean_predicted_window": 9.363184928894043,
+        "mean_oracle_window": 11.754399299621582,
+        "last_block_threshold": 1.008362889289856,
+        "guaranteed_max_window": 50
+      }
+    },
+    "6": {
+      "block_size": 6,
+      "max_gamma": 50,
+      "model_horizon": 48,
+      "eligible_branches": 33913,
+      "total_branches": 43002,
+      "selection": "minimum window MAE, then exact rate and excess",
+      "best": {
+        "threshold": 0.7,
+        "rho": 1.06,
+        "mean_absolute_window_error": 4.5235748291015625,
+        "mean_early_tokens": 3.703181743621826,
+        "mean_excess_tokens": 0.8203933835029602,
+        "exact_window_rate": 0.620322585105896,
+        "mean_predicted_window": 9.4515962600708,
+        "mean_oracle_window": 12.33438491821289,
+        "last_block_threshold": 1.0525407791137695,
+        "guaranteed_max_window": 48
+      }
+    },
+    "7": {
+      "block_size": 7,
+      "max_gamma": 50,
+      "model_horizon": 49,
+      "eligible_branches": 33772,
+      "total_branches": 43002,
+      "selection": "minimum window MAE, then exact rate and excess",
+      "best": {
+        "threshold": 0.75,
+        "rho": 1.05,
+        "mean_absolute_window_error": 4.333856582641602,
+        "mean_early_tokens": 3.8071775436401367,
+        "mean_excess_tokens": 0.5266789197921753,
+        "exact_window_rate": 0.6892988085746765,
+        "mean_predicted_window": 9.830096244812012,
+        "mean_oracle_window": 13.110594749450684,
+        "last_block_threshold": 1.0050714015960693,
+        "guaranteed_max_window": 49
+      }
+    }
+  }
+}

@@ -77,7 +77,8 @@ Verify it with:
 sha256sum pacer/experiments/preverifier-v1/pacer-preverifier-layer1-epoch4.pt
 ```
 
-The checkpoint was trained for `Qwen/Qwen2.5-0.5B-Instruct`. The recommended policy is block size 4, `t0=0.70`, `rho=1.00`, and maximum window 16.
+The checkpoint was trained for `Qwen/Qwen2.5-0.5B-Instruct`. The recommended
+validation-calibrated policy is block size 4, `t0=0.65`, and `rho=1.04`.
 
 ## Run a prompt
 
@@ -111,9 +112,8 @@ The 0.5B drafter proposes `gamma` tokens and the 3B target verifies the block. T
   --compile \
   --verifier pacer/experiments/preverifier-v1/pacer-preverifier-layer1-epoch4.pt \
   --block-size 4 \
-  --threshold 0.70 \
-  --rho 1.00 \
-  --max-window 16 \
+  --threshold 0.65 \
+  --rho 1.04 \
   --max-new-tokens 256 \
   --prompt "Explain speculative decoding in two paragraphs."
 ```
@@ -153,9 +153,8 @@ Replace `--prompt` with `--dataset gsm8k`. For example:
   --compile \
   --verifier pacer/experiments/preverifier-v1/pacer-preverifier-layer1-epoch4.pt \
   --block-size 4 \
-  --threshold 0.70 \
-  --rho 1.00 \
-  --max-window 16 \
+  --threshold 0.65 \
+  --rho 1.04 \
   --dataset gsm8k \
   --num-prompts 20 \
   --max-new-tokens 512

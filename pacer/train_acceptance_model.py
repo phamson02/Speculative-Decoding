@@ -11,13 +11,12 @@ from typing import Any, NamedTuple
 import pyarrow.parquet as pq
 import torch
 from safetensors.torch import load_file
-from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 from torch.nn import functional as F
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM
 
 from pacer.acceptance_model import DraftBlockAcceptanceModel
-
 
 compiled_create_block_mask = torch.compile(create_block_mask)
 JsonObject = dict[str, Any]
@@ -301,80 +300,16 @@ def binary_metrics(
     }
 
 
-def policy_metrics(
-    branches: list[tuple[torch.Tensor, int]],
-    block_size: int,
-    max_window: int,
-) -> dict[str, float]:
-    """Select the policy with the smallest validation oracle-window error."""
-    branches = [branch for branch in branches if len(branch[0]) >= max_window]
-    if not branches:
-        raise ValueError(f"No complete {max_window}-token branches to evaluate")
-    probabilities = torch.stack(
-        [probabilities[:max_window] for probabilities, _ in branches]
-    )
-    block_scores = probabilities.unflatten(1, (-1, block_size)).mean(dim=-1)
-    accepted_prefixes = torch.tensor([accepted for _, accepted in branches])
-    oracle_windows = (
-        accepted_prefixes.add(block_size - 1)
-        .div(block_size, rounding_mode="floor")
-        .mul(block_size)
-        .clamp(block_size, max_window)
-    )
-    num_blocks = max_window // block_size
-    best: dict[str, float] | None = None
-    for threshold_index in range(10, 91, 5):
-        threshold = threshold_index / 100
-        for rho in (1.0, 1.03, 1.06):
-            thresholds = threshold * rho ** torch.arange(num_blocks)
-            continued = (block_scores > thresholds).cumprod(dim=1)
-            predicted_windows = (continued.sum(dim=1) + 1).clamp_max(
-                num_blocks
-            ) * block_size
-            differences = predicted_windows - oracle_windows
-
-            count = len(branches)
-            candidate = {
-                "threshold": threshold,
-                "rho": rho,
-                "mean_absolute_window_error": float(differences.abs().float().mean()),
-                "mean_early_tokens": float((-differences).clamp_min(0).float().mean()),
-                "mean_excess_tokens": float(differences.clamp_min(0).float().mean()),
-                "exact_window_rate": float((differences == 0).float().mean()),
-                "mean_predicted_window": float(predicted_windows.float().mean()),
-                "mean_oracle_window": float(oracle_windows.float().mean()),
-                "branches": float(count),
-            }
-            if best is None or (
-                candidate["mean_absolute_window_error"],
-                -candidate["exact_window_rate"],
-                candidate["mean_excess_tokens"],
-                candidate["threshold"],
-                candidate["rho"],
-            ) < (
-                best["mean_absolute_window_error"],
-                -best["exact_window_rate"],
-                best["mean_excess_tokens"],
-                best["threshold"],
-                best["rho"],
-            ):
-                best = candidate
-    if best is None:
-        raise ValueError("Cannot evaluate a policy without trajectory branches")
-    return best
-
-
 @torch.no_grad()
 def evaluate_split(
     verifier: DraftBlockAcceptanceModel,
     dataset_dir: Path,
     shard_rows: dict[int, list[int]],
     split: str,
-) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
+) -> dict[str, float]:
     verifier.eval()
     probabilities = []
     labels = []
-    branches: list[tuple[torch.Tensor, int]] = []
     loss_sum = 0.0
     total_rows = sum(len(indices) for indices in shard_rows.values())
     for row, hidden_states in tqdm(
@@ -399,15 +334,6 @@ def evaluate_split(
                 )
             probabilities.append(logits.sigmoid().float().cpu())
             labels.append(batch.labels.bool().cpu())
-            offset = 0
-            for branch_index in row["packs"][pack_index]["branch_indices"]:
-                branch_labels = row["branches"][branch_index]["acceptance_labels"]
-                branch_length = len(branch_labels)
-                branch_probabilities = probabilities[-1][
-                    offset : offset + branch_length
-                ]
-                branches.append((branch_probabilities, sum(branch_labels)))
-                offset += branch_length
 
     if not labels:
         raise ValueError(f"The {split} split is empty")
@@ -416,12 +342,8 @@ def evaluate_split(
         torch.cat(labels),
         loss_sum,
     )
-    policies = {
-        str(max_window): policy_metrics(branches, 4, max_window)
-        for max_window in (16, 32)
-    }
     verifier.train()
-    return token_metrics, policies
+    return token_metrics
 
 
 def print_metrics(name: str, metrics: dict[str, float]) -> None:
@@ -514,7 +436,7 @@ def main(args: argparse.Namespace) -> None:
     latest_path = output_path.parent / "latest.pt"
     metrics_path = output_path.parent / "metrics.jsonl"
     start_epoch = 0
-    best_score = (float("inf"), float("inf"))
+    best_validation_loss = float("inf")
     if args.resume:
         resume_checkpoint = torch.load(
             args.resume,
@@ -526,7 +448,10 @@ def main(args: argparse.Namespace) -> None:
         verifier.load_state_dict(resume_checkpoint["model"])
         optimizer.load_state_dict(resume_checkpoint["optimizer"])
         start_epoch = resume_checkpoint["epoch"]
-        best_score = tuple(resume_checkpoint["best_score"])
+        if resume_checkpoint.get("checkpoint_selection") == "validation_bce":
+            best_validation_loss = resume_checkpoint["best_validation_loss"]
+        else:
+            print("Resetting previous checkpoint-selection score to validation BCE")
         print(f"Resuming after epoch {start_epoch} from {args.resume}")
 
     metadata = checkpoint_metadata(verifier, args, manifest)
@@ -571,22 +496,13 @@ def main(args: argparse.Namespace) -> None:
             f"accuracy={train_metrics['accuracy']:.4f} "
             f"acceptance_probability={train_metrics['acceptance_probability']:.4f}"
         )
-        val_metrics, val_policies = evaluate_split(
+        val_metrics = evaluate_split(
             verifier,
             dataset_dir,
             split_rows["val"],
             "validation",
         )
         print_metrics("Validation", val_metrics)
-        for max_window, policy in val_policies.items():
-            print(
-                f"Policy cap {max_window}: t0={policy['threshold']:.2f} "
-                f"rho={policy['rho']:.2f} "
-                f"window_MAE={policy['mean_absolute_window_error']:.3f} "
-                f"exact={policy['exact_window_rate']:.3f} "
-                f"early={policy['mean_early_tokens']:.3f} "
-                f"excess={policy['mean_excess_tokens']:.3f}"
-            )
 
         checkpoint_data = {
             **metadata,
@@ -594,17 +510,13 @@ def main(args: argparse.Namespace) -> None:
             "epoch": epoch + 1,
             "train_metrics": train_metrics,
             "validation_metrics": val_metrics,
-            "validation_policies": val_policies,
+            "checkpoint_selection": "validation_bce",
         }
         epoch_path = output_path.parent / f"epoch-{epoch + 1:03d}.pt"
         save_checkpoint(checkpoint_data, epoch_path)
 
-        score = (
-            val_policies["16"]["mean_absolute_window_error"],
-            -val_metrics["average_precision"],
-        )
-        if score < best_score:
-            best_score = score
+        if val_metrics["loss"] < best_validation_loss:
+            best_validation_loss = val_metrics["loss"]
             save_checkpoint(checkpoint_data, output_path)
             print(f"Saved best checkpoint to {output_path}")
 
@@ -612,7 +524,7 @@ def main(args: argparse.Namespace) -> None:
             {
                 **checkpoint_data,
                 "optimizer": optimizer.state_dict(),
-                "best_score": best_score,
+                "best_validation_loss": best_validation_loss,
             },
             latest_path,
         )
@@ -623,7 +535,6 @@ def main(args: argparse.Namespace) -> None:
                         "epoch": epoch + 1,
                         "train": train_metrics,
                         "validation": val_metrics,
-                        "policies": val_policies,
                     }
                 )
                 + "\n"
@@ -632,7 +543,7 @@ def main(args: argparse.Namespace) -> None:
 
     checkpoint = torch.load(output_path, map_location="cpu", weights_only=True)
     verifier.load_state_dict(checkpoint["model"])
-    test_metrics, test_policies = evaluate_split(
+    test_metrics = evaluate_split(
         verifier,
         dataset_dir,
         split_rows["test"],
@@ -640,7 +551,6 @@ def main(args: argparse.Namespace) -> None:
     )
     print_metrics("Test", test_metrics)
     checkpoint["test_metrics"] = test_metrics
-    checkpoint["test_policies"] = test_policies
     save_checkpoint(checkpoint, output_path)
 
 

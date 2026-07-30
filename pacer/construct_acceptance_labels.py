@@ -22,7 +22,6 @@ from transformers import (
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.models.qwen2.modeling_qwen2 import Qwen2ForCausalLM
 
-
 JsonObject = dict[str, Any]
 DATASET_FORMAT = "packed_trajectory_safetensors_v1"
 METADATA_SCHEMA = pa.schema(
