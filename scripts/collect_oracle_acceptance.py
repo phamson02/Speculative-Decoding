@@ -20,12 +20,16 @@ def main():
     use_compile = args.mode == "compiled"
     attn = "flex_fa4" if use_compile else "sdpa"
     common = {"dtype": torch.bfloat16, "attn_implementation": attn}
-    target = AutoModelForCausalLM.from_pretrained(args.target_model, **common).to(
-        "cuda"
-    ).eval()
-    drafter = AutoModelForCausalLM.from_pretrained(args.draft_model, **common).to(
-        "cuda"
-    ).eval()
+    target = (
+        AutoModelForCausalLM.from_pretrained(args.target_model, **common)
+        .to("cuda")
+        .eval()
+    )
+    drafter = (
+        AutoModelForCausalLM.from_pretrained(args.draft_model, **common)
+        .to("cuda")
+        .eval()
+    )
     assert drafter.config.vocab_size == target.config.vocab_size
     tokenizer = AutoTokenizer.from_pretrained(args.target_model)
 
@@ -67,8 +71,10 @@ def main():
             )
 
     rows = []
-    iterator = samples if args.prompt else tqdm(
-        samples, desc=f"{args.mode} gamma={args.gamma}"
+    iterator = (
+        samples
+        if args.prompt
+        else tqdm(samples, desc=f"{args.mode} gamma={args.gamma}")
     )
     if args.prompt:
         print("Response:")
@@ -133,8 +139,6 @@ if __name__ == "__main__":
         default=8,
         help="Speculative decoding rounds per prompt (default: 8).",
     )
-    parser.add_argument(
-        "--output", default="benchmarks/oracle_acceptance_lengths.csv"
-    )
+    parser.add_argument("--output", default="benchmarks/oracle_acceptance_lengths.csv")
     args = parser.parse_args()
     main()

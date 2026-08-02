@@ -52,13 +52,13 @@ def compiled_drafter_step(drafter: PreTrainedModel) -> Callable:
 
 
 def verifier_step(verifier: DraftBlockAcceptanceModel) -> Callable:
-    """Return the fixed-position verifier forward used with StaticCache."""
+    """Return the position-tagged verifier forward."""
 
     def step(
         hidden: torch.Tensor,
         draft_positions: torch.Tensor,
         position_ids: torch.Tensor,
-        cache: StaticCache,
+        cache: Cache,
     ) -> torch.Tensor:
         is_draft = (draft_positions >= 0).unsqueeze(-1)
         block_input = (
@@ -115,39 +115,77 @@ def run_verifier(
     cache: Cache,
     states: torch.Tensor,
     live_length: int,
-    draft_offset: int,
+    draft_positions: torch.Tensor | int,
     use_compile: bool,
     compile_step: bool = True,
 ) -> torch.Tensor:
-    """Append states to the verifier cache and return acceptance logits."""
-    if not use_compile:
-        if draft_offset >= 0:
-            logits, _ = verifier.forward_block(
-                states,
-                past_key_values=cache,
-                draft_position_offset=draft_offset,
+    """Append states and return logits using explicit tags or an offset shorthand."""
+    length = states.shape[1]
+    if isinstance(draft_positions, int):
+        if draft_positions >= 0:
+            draft_positions = torch.arange(
+                draft_positions,
+                draft_positions + length,
+                device=states.device,
             )
         else:
-            logits, _ = verifier(states, past_key_values=cache)
-        return logits
-
-    length = states.shape[1]
-    if draft_offset >= 0:
-        draft_positions = torch.arange(
-            draft_offset, draft_offset + length, device=states.device
-        )
-    else:
-        draft_positions = torch.full(
-            (length,), -1, dtype=torch.long, device=states.device
-        )
+            draft_positions = torch.full(
+                (length,), -1, dtype=torch.long, device=states.device
+            )
     position_ids = torch.arange(live_length, live_length + length, device=states.device)
-    step = compiled_verifier_step(verifier) if compile_step else verifier_step(verifier)
+    step = (
+        compiled_verifier_step(verifier)
+        if use_compile and compile_step
+        else verifier_step(verifier)
+    )
     return step(
         states,
         draft_positions.unsqueeze(0),
         position_ids.unsqueeze(0),
         cache,
     )
+
+
+def pack_verifier_input(
+    committed_states: torch.Tensor,
+    draft_states: torch.Tensor,
+    padded_length: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, slice]:
+    """Pack committed and draft states with their verifier position tags."""
+    committed_length = committed_states.shape[1]
+    draft_length = draft_states.shape[1]
+    input_length = committed_length + draft_length
+    output_length = padded_length if padded_length is not None else input_length
+    padding = output_length - input_length
+    states = torch.cat(
+        [
+            committed_states,
+            draft_states,
+            draft_states[:, -1:].expand(-1, padding, -1),
+        ],
+        dim=1,
+    )
+    draft_positions = torch.tensor(
+        [-1] * committed_length + list(range(draft_length)) + [-1] * padding,
+        dtype=torch.long,
+        device=states.device,
+    )
+    draft_slice = slice(
+        committed_length,
+        committed_length + draft_length,
+    )
+    return states, draft_positions, draft_slice
+
+
+def verifier_input_buckets(max_window: int, block_size: int) -> tuple[int, ...]:
+    """Return power-of-two fused-input buckets capped at its maximum length."""
+    max_length = max_window + block_size + 1
+    buckets = []
+    length = 2 * block_size
+    while length < max_length:
+        buckets.append(length)
+        length *= 2
+    return (*buckets, max_length)
 
 
 def load_verifier(
@@ -157,6 +195,11 @@ def load_verifier(
 ) -> tuple[DraftBlockAcceptanceModel, dict[str, Any]]:
     """Load a verifier checkpoint around its draft-model decoder layers."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    draft_model = drafter.name_or_path
+    if draft_model and checkpoint["draft_model"] != draft_model:
+        raise ValueError(
+            f"Verifier was trained for {checkpoint['draft_model']}, not {draft_model}"
+        )
     num_layers = checkpoint.get("num_layers", 1)
     verifier = DraftBlockAcceptanceModel(
         drafter,

@@ -17,8 +17,8 @@ LABELS = {
     "ar": "Autoregressive (target only)",
     "fixed": "Fixed window γ = {gamma}",
     "pacer": "PACER-lite (real verifier)",
-    "oracle": "Oracle windows (free)",
-    "oracle-charged": "Oracle windows (verifier charged)",
+    "oracle": "Oracle without pre-verifier overhead",
+    "oracle-charged": "Oracle with pre-verifier overhead",
 }
 
 
@@ -76,7 +76,7 @@ def main() -> None:
         lines += [
             "",
             (
-                f"Verifier overhead (charged vs free oracle, identical decisions): "
+                "Pre-verifier overhead (same oracle decisions): "
                 f"{free - charged:.1f} tok/s, "
                 f"{(free - charged) / free:.1%} of free-oracle throughput."
             ),

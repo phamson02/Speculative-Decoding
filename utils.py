@@ -4,7 +4,7 @@ from collections.abc import Callable
 import torch
 from flash_attn.cute.interface import _flash_attn_fwd
 from transformers import AttentionInterface, PreTrainedModel, PreTrainedTokenizerBase
-from transformers.cache_utils import StaticCache, StaticLayer
+from transformers.cache_utils import DynamicCache, StaticCache, StaticLayer
 
 # Fixed capacity keeps cache tensor addresses and shapes stable for CUDA graphs.
 STATIC_CACHE_LEN = 1024
@@ -85,6 +85,15 @@ def static_cache(
         layer.self_attn._flex_cache = cache
     cache.reset()
     return cache
+
+
+def set_cache_length(cache: StaticCache | DynamicCache, length: int) -> None:
+    """Set the live length of a static or dynamic append-only cache."""
+    if isinstance(cache, StaticCache):
+        for layer in cache.layers:
+            layer.cumulative_length.fill_(length)
+    elif isinstance(cache, DynamicCache):
+        cache.crop(length)
 
 
 def stop_token(tokenizer: PreTrainedTokenizerBase, token: str | None) -> int:

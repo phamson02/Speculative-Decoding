@@ -13,19 +13,16 @@ from transformers import (
 )
 from transformers.cache_utils import DynamicCache
 
-from pacer.acceptance_model import DraftBlockAcceptanceModel
 from pacer.runtime import (
     compiled_drafter_step,
     drafter_hidden_step,
-    load_verifier,
-    run_verifier,
-    verifier_static_cache,
 )
 from run_baseline_ar import autoregressive_generate
 from utils import (
     STATIC_CACHE_LEN,
     compiled_forward,
     extract_last_number,
+    set_cache_length,
     static_cache,
 )
 
@@ -73,19 +70,11 @@ def oracle_generate(
     match_lengths: list[int],
     max_window: int,
     block_size: int,
-    verifier: DraftBlockAcceptanceModel | None = None,
     use_compile: bool = False,
     on_prefill_done: Callable[[], None] | None = None,
     static_cache_len: int = STATIC_CACHE_LEN,
 ) -> tuple[list[int], dict[str, float]]:
-    """Speculative decoding with oracle window sizes. Returns (y, stats).
-
-    With a verifier, every decision still comes from the oracle table, but the
-    verifier's compute runs exactly as in run_pacer_lite.py — prompt prefill,
-    per-cycle history reinsertion, one scoring forward per drafted block (one
-    minimal score on zero-draft cycles), each with its decision host sync, and
-    the cache rewinds — so the throughput difference against the free oracle
-    is purely the cost of carrying a verifier, not of its mistakes."""
+    """Speculative decoding with token-level oracle windows. Returns (y, stats)."""
     device = target.device
     seq = list(input_ids)
     prompt_len = len(seq)
@@ -95,32 +84,22 @@ def oracle_generate(
         target_cache = static_cache(target, static_cache_len)
         drafter_step = compiled_drafter_step(drafter)
         target_fwd = compiled_forward(target)
-        if verifier is not None:
-            verifier_cache = verifier_static_cache(verifier, static_cache_len)
     else:
         drafter_cache, target_cache = DynamicCache(), DynamicCache()
         drafter_step = drafter_hidden_step(drafter)
         target_fwd = target.forward
-        if verifier is not None:
-            verifier_cache = DynamicCache(config=verifier.config)
 
     # Decode-loop forward counts, excluding the prefills below.
     drafter_calls = target_calls = 0
 
-    def drafter_forward(
-        token_ids: list[int],
-    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+    def drafter_forward(token_ids: list[int]) -> torch.Tensor:
         nonlocal drafter_calls
         drafter_calls += 1
-        hidden, logits = drafter_step(
+        _, logits = drafter_step(
             torch.tensor([token_ids], dtype=torch.long, device=device),
             drafter_cache,
         )
-        if verifier is None:
-            return None, logits[0]
-        # Clone hidden states out of the CUDA-graph output buffer before the
-        # next replay overwrites it, as in run_pacer_lite.py.
-        return hidden[0].clone(), logits[0]
+        return logits[0]
 
     def target_forward(tokens: list[int]) -> torch.Tensor:
         """Target logits for the pending tokens, padded to the next block-size
@@ -140,30 +119,19 @@ def oracle_generate(
 
     # Prefill leaves the last prompt token pending for both models, as in
     # run_pacer_lite.py; consuming it yields the first draft proposal.
-    prompt_hidden, _ = drafter_hidden_step(drafter)(
+    drafter_hidden_step(drafter)(
         torch.tensor([seq[:-1]], dtype=torch.long, device=device), drafter_cache
     )
-    if verifier is not None:
-        run_verifier(
-            verifier,
-            verifier_cache,
-            prompt_hidden,
-            0,
-            -1,
-            use_compile,
-            compile_step=False,
-        )
     target(
         input_ids=torch.tensor([seq[:-1]], dtype=torch.long, device=device),
         past_key_values=target_cache,
         use_cache=True,
     )
-    drafter_len = verifier_len = target_len = prompt_len - 1
-    pending_history: list[torch.Tensor] = []
+    drafter_len = target_len = prompt_len - 1
     if on_prefill_done is not None:
         on_prefill_done()
 
-    steps = proposed = divergences = verifier_calls = 0
+    steps = proposed = divergences = 0
     while len(seq) - prompt_len < len(reference):
         committed_len = len(seq)
         generated = committed_len - prompt_len
@@ -173,87 +141,22 @@ def oracle_generate(
         # then produce the drafts. The draft identities are known in advance
         # (they equal y wherever the oracle table says so), but every forward
         # and per-token argmax host sync of real decoding still runs.
-        pending_hidden, next_logits = drafter_forward(seq[drafter_len:])
+        next_logits = drafter_forward(seq[drafter_len:])
         drafter_len = committed_len
-        predicting_hidden = pending_hidden[-1] if verifier is not None else None
-
-        # Reinsert the raw states of tokens committed last cycle into the
-        # verifier cache, exactly as run_pacer_lite.py does before scoring.
-        if verifier is not None:
-            history = pending_history + list(pending_hidden)
-            if verifier_len + len(history) != committed_len:
-                raise RuntimeError("Verifier history and committed prefix diverged")
-            if use_compile:
-                history += [history[-1]] * (max_window + 1 - len(history))
-                run_verifier(
-                    verifier,
-                    verifier_cache,
-                    torch.stack(history).unsqueeze(0),
-                    verifier_len,
-                    -1,
-                    use_compile,
-                )
-                for layer in verifier_cache.layers:
-                    layer.cumulative_length.fill_(committed_len)
-            else:
-                verifier(
-                    torch.stack(history).unsqueeze(0),
-                    past_key_values=verifier_cache,
-                )
-            verifier_calls += 1
-            verifier_len = committed_len
-            pending_history = []
 
         draft_tokens: list[int] = []
-        draft_features: list[torch.Tensor] = []
-        draft_token_hidden: list[torch.Tensor] = []
         while len(draft_tokens) < window:
             block_len = min(block_size, window - len(draft_tokens))
             for block_index in range(block_len):
                 position = generated + len(draft_tokens)
                 divergences += int(next_logits.argmax()) != reference[position]
                 draft_tokens.append(reference[position])
-                if verifier is not None:
-                    draft_features.append(predicting_hidden)
                 if block_index + 1 < block_len:
-                    hidden, next_logits = drafter_forward([draft_tokens[-1]])
+                    next_logits = drafter_forward([draft_tokens[-1]])
                     drafter_len += 1
-                    if verifier is not None:
-                        predicting_hidden = hidden[0]
-                        draft_token_hidden.append(predicting_hidden)
-            # A real verifier scores every drafted block and syncs the score
-            # to the host to decide whether to continue.
-            if verifier is not None:
-                block_states = torch.stack(draft_features[-block_len:]).unsqueeze(0)
-                offset = len(draft_tokens) - block_len
-                block_logits = run_verifier(
-                    verifier,
-                    verifier_cache,
-                    block_states,
-                    committed_len + offset,
-                    offset,
-                    use_compile,
-                )
-                float(block_logits.sigmoid().mean())
-                verifier_calls += 1
             if len(draft_tokens) < window:
-                hidden, next_logits = drafter_forward([draft_tokens[-1]])
+                next_logits = drafter_forward([draft_tokens[-1]])
                 drafter_len += 1
-                if verifier is not None:
-                    predicting_hidden = hidden[0]
-                    draft_token_hidden.append(predicting_hidden)
-        # Even a zero-draft decision needs one look at the pending feature.
-        if verifier is not None and window == 0:
-            block_logits = run_verifier(
-                verifier,
-                verifier_cache,
-                torch.stack([predicting_hidden]).unsqueeze(0),
-                committed_len,
-                0,
-                use_compile,
-            )
-            float(block_logits.sigmoid().mean())
-            verifier_calls += 1
 
         # One target forward verifies every draft plus one bonus token.
         pending = (seq + draft_tokens)[target_len:]
@@ -268,33 +171,17 @@ def oracle_generate(
         proposed += window
         seq += new_tokens
 
-        # Leave the last committed token pending for both models; the verifier
-        # rewinds to the cycle-start prefix as in run_pacer_lite.py.
+        # Leave the last committed token pending for both models.
         drafter_len = min(drafter_len, len(seq) - 1)
         target_len = len(seq) - 1
-        if use_compile:
-            for layer in drafter_cache.layers:
-                layer.cumulative_length.fill_(drafter_len)
-            for layer in target_cache.layers:
-                layer.cumulative_length.fill_(target_len)
-        else:
-            drafter_cache.crop(drafter_len)
-            target_cache.crop(target_len)
-        if verifier is not None:
-            pending_history = draft_token_hidden
-            if use_compile:
-                for layer in verifier_cache.layers:
-                    layer.cumulative_length.fill_(committed_len)
-            else:
-                verifier_cache.crop(committed_len)
-            verifier_len = committed_len
+        set_cache_length(drafter_cache, drafter_len)
+        set_cache_length(target_cache, target_len)
 
     stats = {
         "steps": steps,
         "mean_window": proposed / max(steps, 1),
         "tokens_per_step": len(reference) / max(steps, 1),
         "divergences": divergences,
-        "verifier_calls": verifier_calls,
         "drafter_calls": drafter_calls,
         "target_calls": target_calls,
     }
@@ -307,7 +194,6 @@ def warmup_compile(
     tokenizer: PreTrainedTokenizerBase,
     block_size: int,
     max_window: int,
-    verifier: DraftBlockAcceptanceModel | None = None,
 ) -> None:
     """Compile every decode shape before timed generation."""
     ids = tokenizer.apply_chat_template(
@@ -317,9 +203,8 @@ def warmup_compile(
     for _ in range(2):
         autoregressive_generate(target, ids, -1, 8, use_compile=True)
     # A synthetic oracle table drives one generation through every drafter
-    # consume shape (one and two tokens), every bucketed target verify shape,
-    # and — with a verifier — every full and partial block scoring shape, so
-    # nothing compiles inside timed generation.
+    # consume shape (one and two tokens) and every bucketed target verify shape,
+    # so nothing compiles inside timed generation.
     windows = sorted(
         {0, 1, 2, 2 * block_size - 1}
         | set(range(block_size, max_window + 1, block_size))
@@ -340,7 +225,6 @@ def warmup_compile(
             match_lengths,
             max_window,
             block_size,
-            verifier=verifier,
             use_compile=True,
         )
 
@@ -353,7 +237,6 @@ def generate_answer(
     max_new_tokens: int,
     max_window: int,
     block_size: int,
-    verifier: DraftBlockAcceptanceModel | None = None,
     use_compile: bool = False,
 ) -> tuple[str, int, float, dict[str, float]]:
     """Chat-format the question and return (text, num_tokens, seconds, stats).
@@ -380,7 +263,6 @@ def generate_answer(
         match_lengths,
         max_window,
         block_size,
-        verifier=verifier,
         use_compile=use_compile,
     )
     elapsed = time.perf_counter() - start
@@ -396,7 +278,6 @@ def run_gsm8k(
     max_new_tokens: int,
     max_window: int,
     block_size: int,
-    verifier: DraftBlockAcceptanceModel | None = None,
     use_compile: bool = False,
 ) -> None:
     from datasets import load_dataset
@@ -417,7 +298,6 @@ def run_gsm8k(
             max_new_tokens,
             max_window,
             block_size,
-            verifier=verifier,
             use_compile=use_compile,
         )
         gold = sample["answer"].split("####")[-1].strip().replace(",", "")
@@ -456,20 +336,10 @@ def main() -> None:
     )
     tokenizer = AutoTokenizer.from_pretrained(args.target_model)
 
-    verifier = None
-    if args.verifier:
-        verifier, checkpoint = load_verifier(args.verifier, drafter, attn)
-        if not 0 < args.max_window <= checkpoint["max_gamma"]:
-            raise ValueError(
-                f"--max-window must be in [1, {checkpoint['max_gamma']}] "
-                "(the verifier's trained max_gamma)"
-            )
-
-    cost_mode = "charged" if verifier is not None else "free"
     print(
         f"Running on {device} with target {args.target_model}, "
         f"drafter {args.draft_model}, block={args.block_size}, "
-        f"max_window={args.max_window}, verifier cost {cost_mode}"
+        f"max_window={args.max_window}"
     )
     if args.compile:
         print("Compiling decode steps (one-time warmup, can take a few minutes)...")
@@ -480,7 +350,6 @@ def main() -> None:
             tokenizer,
             args.block_size,
             args.max_window,
-            verifier=verifier,
         )
         print(f"Compiled in {time.perf_counter() - start:.1f}s")
 
@@ -493,7 +362,6 @@ def main() -> None:
             args.max_new_tokens,
             args.max_window,
             args.block_size,
-            verifier=verifier,
             use_compile=args.compile,
         )
     else:
@@ -505,7 +373,6 @@ def main() -> None:
             args.max_new_tokens,
             args.max_window,
             args.block_size,
-            verifier=verifier,
             use_compile=args.compile,
         )
         print(f"User: {args.prompt}")
@@ -547,16 +414,6 @@ if __name__ == "__main__":
         default=32,
         help="Hard cap on drafted tokens per target verification.",
     )
-    parser.add_argument(
-        "--verifier",
-        type=str,
-        default=None,
-        help="Path to a trained acceptance verifier checkpoint. When given, "
-        "the verifier's compute runs on the critical path exactly as in "
-        "run_pacer_lite.py while every decision still comes from the oracle "
-        "table, isolating the verifier's cost from its mistakes.",
-    )
-
     input_group = parser.add_mutually_exclusive_group(required=False)
     input_group.add_argument(
         "--prompt",

@@ -1,4 +1,4 @@
-"""Calibrate a rho-terminated PACER policy on CodeAlpaca validation."""
+"""Calibrate a PACER policy on CodeAlpaca validation."""
 
 import argparse
 import gc
@@ -33,12 +33,13 @@ def policy_inputs(branches, block_size, max_gamma):
     )
     block_scores = probabilities.unflatten(1, (-1, block_size)).mean(dim=-1)
     accepted = torch.tensor([accepted for _, accepted in eligible])
-    # Round acceptance up to a block boundary, then cap it at the model horizon.
+    # Include the first block containing a rejection. If acceptance ends exactly
+    # on a block boundary, the following block is still drafted before stopping.
     oracle = (
-        accepted.add(block_size - 1)
-        .div(block_size, rounding_mode="floor")
+        accepted.div(block_size, rounding_mode="floor")
+        .add(1)
         .mul(block_size)
-        .clamp(block_size, horizon)
+        .clamp_max(horizon)
     )
     return block_scores, oracle, horizon, len(eligible)
 
@@ -47,10 +48,6 @@ def score_policy(block_scores, oracle, block_size, threshold, rho):
     """Evaluate one geometrically increasing threshold policy."""
     num_blocks = block_scores.shape[1]
     thresholds = threshold * rho ** torch.arange(num_blocks)
-    if thresholds[-1] < 1:
-        raise ValueError("Policy does not guarantee rho-terminated drafting")
-    # Once a threshold reaches one, no probability can pass it.
-    stop_block = int((thresholds >= 1).nonzero()[0]) + 1
     # A block is drafted only if every preceding block passed its threshold.
     continued = (block_scores > thresholds).cumprod(dim=1)
     predicted = (continued.sum(dim=1) + 1).clamp_max(num_blocks) * block_size
@@ -59,17 +56,11 @@ def score_policy(block_scores, oracle, block_size, threshold, rho):
         "threshold": threshold,
         "rho": rho,
         "mean_absolute_window_error": float(differences.abs().float().mean()),
-        "mean_early_tokens": float(
-            (-differences).clamp_min(0).float().mean()
-        ),
-        "mean_excess_tokens": float(
-            differences.clamp_min(0).float().mean()
-        ),
+        "mean_early_tokens": float((-differences).clamp_min(0).float().mean()),
+        "mean_excess_tokens": float(differences.clamp_min(0).float().mean()),
         "exact_window_rate": float((differences == 0).float().mean()),
         "mean_predicted_window": float(predicted.float().mean()),
         "mean_oracle_window": float(oracle.float().mean()),
-        "last_block_threshold": float(thresholds[-1]),
-        "guaranteed_max_window": stop_block * block_size,
     }
 
 
@@ -83,11 +74,9 @@ def policy_metrics(branches, block_size, max_gamma):
         threshold = threshold_index / 100
         for rho_index in range(101, 121):
             rho = rho_index / 100
-            thresholds = threshold * rho ** torch.arange(horizon // block_size)
-            if thresholds[-1] >= 1:
-                candidates.append(
-                    score_policy(block_scores, oracle, block_size, threshold, rho)
-                )
+            candidates.append(
+                score_policy(block_scores, oracle, block_size, threshold, rho)
+            )
     # Prefer low window error, then more exact matches and less excess drafting.
     candidates.sort(
         key=lambda candidate: (
@@ -96,8 +85,6 @@ def policy_metrics(branches, block_size, max_gamma):
             candidate["mean_excess_tokens"],
         )
     )
-    if not candidates:
-        raise ValueError("No rho-terminated policy candidates")
     result = {
         "block_size": block_size,
         "max_gamma": max_gamma,
@@ -192,9 +179,7 @@ if __name__ == "__main__":
         "--checkpoint",
         default="pacer/experiments/verifiers/layer1/best.pt",
     )
-    parser.add_argument(
-        "--dataset", default="pacer/codealpaca_acceptance_dataset"
-    )
+    parser.add_argument("--dataset", default="pacer/codealpaca_acceptance_dataset")
     parser.add_argument("--block-sizes", type=int, nargs="+", default=[4])
     parser.add_argument("--output")
     main(parser.parse_args())

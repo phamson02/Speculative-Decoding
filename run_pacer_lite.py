@@ -19,7 +19,9 @@ from pacer.runtime import (
     compiled_drafter_step,
     drafter_hidden_step,
     load_verifier,
+    pack_verifier_input,
     run_verifier,
+    verifier_input_buckets,
     verifier_static_cache,
 )
 from utils import (
@@ -27,8 +29,12 @@ from utils import (
     StreamPrinter,
     compiled_forward,
     extract_last_number,
+    set_cache_length,
     static_cache,
 )
+
+# Block and bucket sweeps intentionally specialize a finite set of static shapes.
+torch._dynamo.config.recompile_limit = 64
 
 
 @torch.no_grad()
@@ -66,6 +72,10 @@ def pacer_generate(
         verifier_cache = DynamicCache(config=verifier.config)
         drafter_step = drafter_hidden_step(drafter)
         target_fwd = target.forward
+
+    verifier_buckets = (
+        verifier_input_buckets(max_window, block_size) if use_compile else ()
+    )
 
     # Decode-loop forward counts, excluding the prefills below.
     drafter_calls = target_calls = verifier_calls = 0
@@ -120,7 +130,7 @@ def pacer_generate(
         use_cache=True,
     )
     drafter_len = verifier_len = target_len = prompt_len - 1
-    pending_history: list[torch.Tensor] = []
+    pending_verifier_states: list[torch.Tensor] = []
     if on_prefill_done is not None:
         on_prefill_done()
 
@@ -136,29 +146,13 @@ def pacer_generate(
         drafter_len += len(pending)
         predicting_hidden = pending_hidden[-1]
 
-        # Draft states committed in the previous cycle had draft-position
-        # embeddings in the verifier cache. Reinsert their raw states together
-        # with the newly consumed correction or bonus token before scoring.
-        history = pending_history + list(pending_hidden)
-        if verifier_len + len(history) != committed_len:
-            raise RuntimeError("Verifier history and committed prefix diverged")
-        if use_compile:
-            history += [history[-1]] * (max_window + 1 - len(history))
-            run_verifier(
-                verifier,
-                verifier_cache,
-                torch.stack(history).unsqueeze(0),
-                verifier_len,
-                -1,
-                use_compile,
-            )
-            for layer in verifier_cache.layers:
-                layer.cumulative_length.fill_(committed_len)
-        else:
-            verifier(torch.stack(history).unsqueeze(0), past_key_values=verifier_cache)
-        verifier_calls += 1
-        verifier_len = committed_len
-        pending_history = []
+        # Reinsert accepted draft states without draft-position embeddings,
+        # together with the newly consumed correction or bonus token.
+        uncached_states = torch.stack(
+            pending_verifier_states + list(pending_hidden)
+        ).unsqueeze(0)
+        if verifier_len + uncached_states.shape[1] != committed_len:
+            raise RuntimeError("Verifier cache and committed prefix diverged")
 
         # Draft block by block until the verifier predicts rejection. A draft
         # token is fed back only when another proposal is needed; the final
@@ -169,6 +163,7 @@ def pacer_generate(
         t = threshold
         drafted_eos = False
         while len(draft_tokens) < max_window:
+            draft_offset = len(draft_tokens)
             block_len = min(block_size, max_window - len(draft_tokens))
             for block_index in range(block_len):
                 draft_id = int(next_logits.argmax())
@@ -182,20 +177,52 @@ def pacer_generate(
                     drafter_len += 1
                     predicting_hidden = hidden[0]
                     draft_token_hidden.append(predicting_hidden)
+            drafted_block_len = len(draft_tokens) - draft_offset
+            block_states = torch.stack(draft_features[-drafted_block_len:]).unsqueeze(0)
+            if uncached_states is not None:
+                input_length = uncached_states.shape[1] + block_states.shape[1]
+                padded_length = (
+                    next(
+                        bucket for bucket in verifier_buckets if input_length <= bucket
+                    )
+                    if use_compile
+                    else None
+                )
+                verifier_input, draft_positions, draft_slice = pack_verifier_input(
+                    uncached_states,
+                    block_states,
+                    padded_length,
+                )
+                logits = run_verifier(
+                    verifier,
+                    verifier_cache,
+                    verifier_input,
+                    verifier_len,
+                    draft_positions,
+                    use_compile,
+                )[:, draft_slice]
+                verifier_calls += 1
+                set_cache_length(
+                    verifier_cache,
+                    committed_len + (0 if drafted_eos else drafted_block_len),
+                )
+                uncached_states = None
+            else:
+                if drafted_eos:
+                    break
+                logits = run_verifier(
+                    verifier,
+                    verifier_cache,
+                    block_states,
+                    committed_len + draft_offset,
+                    draft_offset,
+                    use_compile,
+                )
+                verifier_calls += 1
             if drafted_eos:
                 break
-            block_states = torch.stack(draft_features[-block_len:]).unsqueeze(0)
-            offset = len(draft_tokens) - block_len
-            logits = run_verifier(
-                verifier,
-                verifier_cache,
-                block_states,
-                committed_len + offset,
-                offset,
-                use_compile,
-            )
-            verifier_calls += 1
-            if float(logits.sigmoid().mean()) <= t:
+            block_score = float(logits.sigmoid().mean())
+            if block_score <= t:
                 break
             t *= rho
             if len(draft_tokens) < max_window:
@@ -236,27 +263,15 @@ def pacer_generate(
         # committed tokens. The unprocessed correction/bonus (and, after a fully
         # accepted window, its final draft) stays pending for the next cycle.
         drafter_len = min(drafter_len, len(seq) - 1)
-        if use_compile:
-            for layer in drafter_cache.layers:
-                layer.cumulative_length.fill_(drafter_len)
-        else:
-            drafter_cache.crop(drafter_len)
+        set_cache_length(drafter_cache, drafter_len)
 
-        pending_history = draft_token_hidden[:n_accepted]
-        if use_compile:
-            for layer in verifier_cache.layers:
-                layer.cumulative_length.fill_(committed_len)
-        else:
-            verifier_cache.crop(committed_len)
+        pending_verifier_states = draft_token_hidden[:n_accepted]
+        set_cache_length(verifier_cache, committed_len)
         verifier_len = committed_len
 
         # Leave the last committed token pending for the next target forward.
         target_len = len(seq) - 1
-        if use_compile:
-            for layer in target_cache.layers:
-                layer.cumulative_length.fill_(target_len)
-        else:
-            target_cache.crop(target_len)
+        set_cache_length(target_cache, target_len)
 
     stats = {
         "steps": steps,
@@ -317,6 +332,66 @@ def warmup_compile(
         )
         for _ in range(2):
             drafter_fwd(two_tokens, drafter_cache)
+    # Explicitly capture every fused-input bucket and the smaller subsequent-
+    # block shape, regardless of which windows the generation warmup reached.
+    verifier_cache = verifier_static_cache(verifier, STATIC_CACHE_LEN)
+    verifier_parameter = next(verifier.parameters())
+    prefill_states = torch.zeros(
+        1,
+        len(ids),
+        verifier.config.hidden_size,
+        dtype=verifier_parameter.dtype,
+        device=verifier_parameter.device,
+    )
+    block_states = torch.zeros(
+        1,
+        block_size,
+        verifier.config.hidden_size,
+        dtype=verifier_parameter.dtype,
+        device=verifier_parameter.device,
+    )
+    with torch.no_grad():
+        run_verifier(
+            verifier,
+            verifier_cache,
+            prefill_states,
+            0,
+            -1,
+            True,
+            compile_step=False,
+        )
+        for bucket in verifier_input_buckets(max_window, block_size):
+            committed_states = torch.zeros(
+                1,
+                bucket - block_size,
+                verifier.config.hidden_size,
+                dtype=verifier_parameter.dtype,
+                device=verifier_parameter.device,
+            )
+            verifier_input, draft_positions, _ = pack_verifier_input(
+                committed_states,
+                block_states,
+            )
+            for _ in range(2):
+                set_cache_length(verifier_cache, len(ids))
+                run_verifier(
+                    verifier,
+                    verifier_cache,
+                    verifier_input,
+                    len(ids),
+                    draft_positions,
+                    True,
+                )
+        for _ in range(2):
+            set_cache_length(verifier_cache, len(ids))
+            run_verifier(
+                verifier,
+                verifier_cache,
+                block_states,
+                len(ids),
+                0,
+                True,
+            )
     # A generation only exercises the window buckets its verifier scores
     # happen to produce; compile the remaining target verify shapes directly,
     # again only after a real prefill.
@@ -331,8 +406,7 @@ def warmup_compile(
         for window in range(block_size, max_window + 1, block_size):
             tokens = torch.tensor([list(range(window + 1))], device=target.device)
             for _ in range(2):
-                for layer in cache.layers:
-                    layer.cumulative_length.fill_(len(ids))
+                set_cache_length(cache, len(ids))
                 target_fwd(input_ids=tokens, past_key_values=cache, use_cache=True)
 
 
@@ -449,14 +523,7 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.target_model)
 
     verifier, checkpoint = load_verifier(args.verifier, drafter, attn)
-    if checkpoint["draft_model"] != args.draft_model:
-        raise ValueError(
-            f"Verifier was trained for {checkpoint['draft_model']}, "
-            f"not {args.draft_model}"
-        )
-    draft_horizon = block_aligned_horizon(
-        checkpoint["max_gamma"], args.block_size
-    )
+    draft_horizon = block_aligned_horizon(checkpoint["max_gamma"], args.block_size)
 
     print(
         f"Running on {device} with target {args.target_model}, "
@@ -548,13 +615,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--threshold",
         type=float,
-        default=0.65,
+        default=0.60,
         help="Initial block acceptance threshold t0.",
     )
     parser.add_argument(
         "--rho",
         type=float,
-        default=1.04,
+        default=1.01,
         help="Threshold growth factor applied after each accepted block; "
         "larger values constrain long windows.",
     )

@@ -14,7 +14,8 @@ All generation paths are greedy (`argmax`); there is no sampling or repetition p
 | `run_baseline_ar.py` | Target-only autoregressive baseline |
 | `run_spec_decode.py` | Fixed draft window of `gamma` tokens |
 | `run_pacer_lite.py` | Learned PACER pre-verifier chooses the draft window block by block |
-| `run_oracle_spec.py` | Oracle-selected windows, optionally charging verifier compute |
+| `run_oracle_spec.py` | Token-level oracle windows used for the Figure 2 upper bound |
+| `run_oracle_pacer.py` | Perfect PACER block selection, with optional pre-verifier overhead |
 
 Each runner accepts either one chat prompt or the GSM8K test set. Run `python <script> --help` for its complete CLI.
 
@@ -78,7 +79,7 @@ sha256sum pacer/experiments/preverifier-v1/pacer-preverifier-layer1-epoch4.pt
 ```
 
 The checkpoint was trained for `Qwen/Qwen2.5-0.5B-Instruct`. The recommended
-validation-calibrated policy is block size 4, `t0=0.65`, and `rho=1.04`.
+validation-calibrated policy is block size 4, `t0=0.60`, and `rho=1.01`.
 
 ## Run a prompt
 
@@ -112,8 +113,8 @@ The 0.5B drafter proposes `gamma` tokens and the 3B target verifies the block. T
   --compile \
   --verifier pacer/experiments/preverifier-v1/pacer-preverifier-layer1-epoch4.pt \
   --block-size 4 \
-  --threshold 0.65 \
-  --rho 1.04 \
+  --threshold 0.60 \
+  --rho 1.01 \
   --max-new-tokens 256 \
   --prompt "Explain speculative decoding in two paragraphs."
 ```
@@ -131,15 +132,14 @@ PACER scores each drafted block before deciding whether to extend the window. It
   --prompt "Explain speculative decoding in two paragraphs."
 ```
 
-This first builds the target's greedy reference and a drafter-match table, then times only the oracle decode loop.
-To include the real verifier's compute while retaining oracle decisions:
+This first builds the target's greedy reference and a drafter-match table, then times only the token-level oracle decode loop. The separate PACER oracle retains block-level computation and can include the pre-verifier overhead:
 
 ```bash
-.venv/bin/python run_oracle_spec.py \
+.venv/bin/python run_oracle_pacer.py \
   --compile \
-  --verifier pacer/experiments/preverifier-v1/pacer-preverifier-layer1-epoch4.pt \
+  --verifier pacer/experiments/verifiers/layer1/best.pt \
   --block-size 4 \
-  --max-window 32 \
+  --max-window 48 \
   --max-new-tokens 256 \
   --prompt "Explain speculative decoding in two paragraphs."
 ```
@@ -153,8 +153,8 @@ Replace `--prompt` with `--dataset gsm8k`. For example:
   --compile \
   --verifier pacer/experiments/preverifier-v1/pacer-preverifier-layer1-epoch4.pt \
   --block-size 4 \
-  --threshold 0.65 \
-  --rho 1.04 \
+  --threshold 0.60 \
+  --rho 1.01 \
   --dataset gsm8k \
   --num-prompts 20 \
   --max-new-tokens 512

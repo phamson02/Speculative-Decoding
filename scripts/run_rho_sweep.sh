@@ -9,6 +9,8 @@ if [[ "$dataset" != humaneval && "$dataset" != gsm8k ]]; then
 fi
 
 output="benchmarks/pacer_rho_sweep/$dataset"
+threshold=${THRESHOLD:-0.60}
+block_size=${BLOCK_SIZE:-4}
 mkdir -p "$output"
 
 if [[ -e "$output/rho_sweep.csv" ]]; then
@@ -20,5 +22,7 @@ fi
     --dataset "$dataset" \
     --full-dataset \
     --passes 1 \
+    --threshold "$threshold" \
+    --block-size "$block_size" \
     --output "$output/rho_sweep.csv" \
     2>&1 | tee "$output/rho_sweep.log"

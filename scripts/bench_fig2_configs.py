@@ -165,19 +165,18 @@ def run_oracle(drafter, target, tokenizer, prompts, args):
         trace = oracle_step_trace(match_lengths, len(reference))
 
         (output, stats), elapsed = timed_generate(
-            lambda start_timer,
-            ids=input_ids,
-            reference=reference,
-            match_lengths=match_lengths: oracle_generate(
-                drafter,
-                target,
-                ids,
-                reference,
-                match_lengths,
-                args.max_window,
-                args.block_size,
-                use_compile=True,
-                on_prefill_done=start_timer,
+            lambda start_timer, ids=input_ids, reference=reference, match_lengths=match_lengths: (
+                oracle_generate(
+                    drafter,
+                    target,
+                    ids,
+                    reference,
+                    match_lengths,
+                    args.max_window,
+                    args.block_size,
+                    use_compile=True,
+                    on_prefill_done=start_timer,
+                )
             )
         )
         assert output == reference

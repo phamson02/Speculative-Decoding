@@ -1,10 +1,10 @@
 """Benchmark every decoding configuration on HumanEval under one harness.
 
 Measures autoregressive decoding, fixed-window speculative decoding, PACER-lite
-with its trained acceptance verifier, and oracle windows with and without the
-verifier's compute charged to the critical path. Every configuration is timed
-the same way (prefill excluded) and reports throughput, forward-pass counts,
-acceptance length and peak GPU memory.
+with its trained acceptance verifier, and oracle block selection with and
+without the verifier's compute charged to the critical path. Every
+configuration is timed the same way (prefill excluded) and reports throughput,
+forward-pass counts, acceptance length and peak GPU memory.
 
 One configuration per invocation so each gets a clean Dynamo/CUDA-graph state:
 
@@ -14,8 +14,7 @@ One configuration per invocation so each gets a clean Dynamo/CUDA-graph state:
     python scripts/bench_configs.py --config oracle --full-dataset
     python scripts/bench_configs.py --config oracle-charged --full-dataset
 
-Writes one summary row per prompt to --summary-csv and, for the oracle config,
-the per-step maximum acceptance lengths (Figure 2 panel (a)) to --steps-csv.
+Writes one summary row per prompt to --summary-csv.
 """
 
 import argparse
@@ -33,7 +32,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pacer.runtime import block_aligned_horizon, load_verifier
 from run_baseline_ar import autoregressive_generate
-from run_oracle_spec import drafter_match_table, oracle_generate, warmup_compile
+from run_oracle_pacer import (
+    drafter_match_table,
+    oracle_pacer_generate,
+    warmup_compile,
+)
 from run_pacer_lite import pacer_generate
 from run_pacer_lite import warmup_compile as pacer_warmup_compile
 from run_spec_decode import speculative_generate
@@ -54,7 +57,6 @@ SUMMARY_FIELDS = [
     "clipped_steps",
     "peak_alloc_mib",
 ]
-STEP_FIELDS = ["config", "gamma", "task_id", "step", "generated_position", "accepted"]
 
 
 def timed_generate(fn):
@@ -129,18 +131,14 @@ def run_ar(drafter, target, tokenizer, prompts, args):
                 "peak_alloc_mib": peak_mib(),
             }
         )
-    return summary_rows, []
+    return summary_rows
 
 
 def run_pacer(drafter, target, tokenizer, prompts, args):
     """PACER-lite: the trained verifier chooses every window for real."""
     stop_token_id = stop_token(tokenizer, args.stop_token)
-    verifier, checkpoint = load_verifier(
-        args.verifier, drafter, "flex_fa4"
-    )
-    draft_horizon = block_aligned_horizon(
-        checkpoint["max_gamma"], args.block_size
-    )
+    verifier, checkpoint = load_verifier(args.verifier, drafter, "flex_fa4")
+    draft_horizon = block_aligned_horizon(checkpoint["max_gamma"], args.block_size)
     pacer_warmup_compile(
         drafter,
         target,
@@ -189,23 +187,7 @@ def run_pacer(drafter, target, tokenizer, prompts, args):
                 "peak_alloc_mib": peak_mib(),
             }
         )
-    return summary_rows, []
-
-
-def oracle_step_trace(
-    match_lengths: list[int], num_tokens: int
-) -> list[tuple[int, int]]:
-    """Walk the oracle table the way the decode loop does and return
-    (generated_position, maximum acceptance length) for every step.
-
-    The lengths are uncapped: match_lengths already stops at the end of the
-    reference, so no clamping against the token budget is needed."""
-    trace, position = [], 0
-    while position < num_tokens:
-        length = match_lengths[position]
-        trace.append((position, length))
-        position += length + 1
-    return trace
+    return summary_rows
 
 
 def run_fixed(drafter, target, tokenizer, prompts, args):
@@ -224,7 +206,7 @@ def run_fixed(drafter, target, tokenizer, prompts, args):
         )
 
     torch.cuda.reset_peak_memory_stats()
-    summary_rows, step_rows = [], []
+    summary_rows = []
     for task_id, input_ids in tqdm(prompts, desc=f"fixed gamma={args.gamma}"):
         accepted: list[int] = []
         (output, _), elapsed = timed_generate(
@@ -260,24 +242,23 @@ def run_fixed(drafter, target, tokenizer, prompts, args):
                 "peak_alloc_mib": peak_mib(),
             }
         )
-        position = 0
-        for step, length in enumerate(accepted):
-            step_rows.append(
-                {
-                    "config": "fixed",
-                    "gamma": args.gamma,
-                    "task_id": task_id,
-                    "step": step,
-                    "generated_position": position,
-                    "accepted": length,
-                }
-            )
-            position += length + 1
-    return summary_rows, step_rows
+    return summary_rows
+
+
+def count_oracle_cap_hits(
+    match_lengths: list[int], num_tokens: int, max_window: int
+) -> int:
+    """Count decode steps whose matching prefix exceeds the oracle horizon."""
+    hits = position = 0
+    while position < num_tokens:
+        hits += match_lengths[position] > max_window
+        accepted = min(match_lengths[position], max_window, num_tokens - position)
+        position += accepted + 1
+    return hits
 
 
 def run_oracle(drafter, target, tokenizer, prompts, args):
-    """Oracle windows. With --config oracle-charged the verifier's compute runs
+    """Oracle block selection. With --config oracle-charged the verifier runs
     on the critical path while the decisions still come from the oracle table,
     so the throughput gap against the free oracle is the cost of carrying a
     verifier rather than the cost of its mistakes."""
@@ -293,7 +274,7 @@ def run_oracle(drafter, target, tokenizer, prompts, args):
     )
 
     torch.cuda.reset_peak_memory_stats()
-    summary_rows, step_rows = [], []
+    summary_rows = []
     for task_id, input_ids in tqdm(
         prompts, desc=f"{args.config} cap={args.max_window}"
     ):
@@ -307,23 +288,22 @@ def run_oracle(drafter, target, tokenizer, prompts, args):
             use_compile=True,
         )
         match_lengths = drafter_match_table(drafter, input_ids, reference, True)
-        trace = oracle_step_trace(match_lengths, len(reference))
 
         (output, stats), elapsed = timed_generate(
-            lambda start_timer,
-            ids=input_ids,
-            reference=reference,
-            match_lengths=match_lengths: oracle_generate(
-                drafter,
-                target,
-                ids,
-                reference,
-                match_lengths,
-                args.max_window,
-                args.block_size,
-                verifier=verifier,
-                use_compile=True,
-                on_prefill_done=start_timer,
+            lambda start_timer, ids=input_ids, reference=reference, match_lengths=match_lengths: (
+                oracle_pacer_generate(
+                    drafter,
+                    target,
+                    ids,
+                    reference,
+                    match_lengths,
+                    args.max_window,
+                    args.block_size,
+                    eos_token_id=stop_token_id,
+                    verifier=verifier,
+                    use_compile=True,
+                    on_prefill_done=start_timer,
+                )
             )
         )
         assert output == reference
@@ -338,32 +318,23 @@ def run_oracle(drafter, target, tokenizer, prompts, args):
                 "draft_forwards": stats["drafter_calls"],
                 "target_forwards": stats["target_calls"],
                 "verifier_forwards": stats["verifier_calls"],
-                "accepted": len(output) - stats["steps"],
-                "mean_acceptance": stats["mean_window"],
+                "accepted": stats["accepted"],
+                "mean_acceptance": stats["mean_accepted"],
                 # Steps whose ideal window the --max-window cap truncated.
-                "clipped_steps": sum(length > args.max_window for _, length in trace),
+                "clipped_steps": count_oracle_cap_hits(
+                    match_lengths, len(reference), args.max_window
+                ),
                 "peak_alloc_mib": peak_mib(),
             }
         )
-        for step, (position, length) in enumerate(trace):
-            step_rows.append(
-                {
-                    "config": args.config,
-                    "gamma": "",
-                    "task_id": task_id,
-                    "step": step,
-                    "generated_position": position,
-                    "accepted": length,
-                }
-            )
-    return summary_rows, step_rows
+    return summary_rows
 
 
 def append_csv(path: Path, fields: list[str], rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     write_header = not path.exists() or path.stat().st_size == 0
     with path.open("a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
+        writer = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
         if write_header:
             writer.writeheader()
         writer.writerows(rows)
@@ -382,9 +353,7 @@ def main() -> None:
     longest = max(len(input_ids) for _, input_ids in prompts)
     if args.config == "pacer":
         checkpoint = torch.load(args.verifier, map_location="cpu", weights_only=True)
-        window = block_aligned_horizon(
-            checkpoint["max_gamma"], args.block_size
-        )
+        window = block_aligned_horizon(checkpoint["max_gamma"], args.block_size)
     else:
         window = args.max_window
     span = longest + args.max_new_tokens + window + 1
@@ -412,11 +381,10 @@ def main() -> None:
         "oracle": run_oracle,
         "oracle-charged": run_oracle,
     }[args.config]
-    summary_rows, step_rows = runner(drafter, target, tokenizer, prompts, args)
+    summary_rows = runner(drafter, target, tokenizer, prompts, args)
     print(f"Finished in {time.perf_counter() - start:.1f}s")
 
     append_csv(Path(args.summary_csv), SUMMARY_FIELDS, summary_rows)
-    append_csv(Path(args.steps_csv), STEP_FIELDS, step_rows)
 
     tokens = sum(row["num_tokens"] for row in summary_rows)
     seconds = sum(row["decode_seconds"] for row in summary_rows)
@@ -432,7 +400,7 @@ def main() -> None:
     print(f"  acceptance length {(tokens - steps) / steps:.2f}")
     print(f"  clipped steps     {sum(r['clipped_steps'] for r in summary_rows)}")
     print(f"  peak alloc MiB    {max(r['peak_alloc_mib'] for r in summary_rows):.0f}")
-    print(f"\nSaved {args.summary_csv} and {args.steps_csv}")
+    print(f"\nSaved {args.summary_csv}")
 
 
 if __name__ == "__main__":
@@ -455,11 +423,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--threshold",
         type=float,
-        default=0.65,
+        default=0.60,
         help="PACER's initial block acceptance threshold t0.",
     )
     parser.add_argument(
-        "--rho", type=float, default=1.04, help="PACER's threshold growth factor."
+        "--rho", type=float, default=1.01, help="PACER's threshold growth factor."
     )
     parser.add_argument(
         "--max-window",
@@ -471,7 +439,7 @@ if __name__ == "__main__":
         "--block-size",
         type=int,
         default=4,
-        help="Bucket granularity for the compiled target verify shapes.",
+        help="Policy block size and compiled target bucket granularity.",
     )
     dataset_group = parser.add_mutually_exclusive_group()
     dataset_group.add_argument("--num-prompts", type=int, default=20)
@@ -484,9 +452,6 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--summary-csv", default="benchmarks/configs_humaneval/configs.csv"
-    )
-    parser.add_argument(
-        "--steps-csv", default="benchmarks/configs_humaneval/steps.csv"
     )
     args = parser.parse_args()
     main()

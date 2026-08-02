@@ -131,16 +131,23 @@ def run_one(drafter, target, verifier, prompts, stop_token_id, rho, index, args)
     return rows
 
 
-def summarise(rows: list[dict]) -> dict[float, dict[int, float]]:
-    """tokens/s per (rho, pass)."""
-    totals: dict[tuple[float, int], list[float]] = {}
+def summarise(rows: list[dict]) -> dict[float, dict[int, dict[str, float]]]:
+    """Aggregate throughput and verifier forwards for each rho and pass."""
+    totals: dict[tuple[float, int], dict[str, float]] = {}
     for row in rows:
         key = (row["rho"], row["pass"])
-        tokens, seconds = totals.setdefault(key, [0.0, 0.0])
-        totals[key] = [tokens + row["num_tokens"], seconds + row["decode_seconds"]]
-    out: dict[float, dict[int, float]] = {}
-    for (rho, index), (tokens, seconds) in totals.items():
-        out.setdefault(rho, {})[index] = tokens / seconds
+        total = totals.setdefault(
+            key, {"tokens": 0.0, "seconds": 0.0, "verifier_forwards": 0.0}
+        )
+        total["tokens"] += row["num_tokens"]
+        total["seconds"] += row["decode_seconds"]
+        total["verifier_forwards"] += row["verifier_forwards"]
+    out: dict[float, dict[int, dict[str, float]]] = {}
+    for (rho, index), total in totals.items():
+        out.setdefault(rho, {})[index] = {
+            "tokens_per_second": total["tokens"] / total["seconds"],
+            "verifier_forwards": total["verifier_forwards"],
+        }
     return out
 
 
@@ -186,9 +193,7 @@ def main() -> None:
     target.eval()
     drafter.eval()
     verifier, checkpoint = load_verifier(args.verifier, drafter, "flex_fa4")
-    args.model_horizon = block_aligned_horizon(
-        checkpoint["max_gamma"], args.block_size
-    )
+    args.model_horizon = block_aligned_horizon(checkpoint["max_gamma"], args.block_size)
     args.max_window = args.model_horizon
     span = (
         max(len(ids) for _, ids in prompts)
@@ -234,15 +239,26 @@ def main() -> None:
         f"\nb={args.block_size}, t0={args.threshold}, "
         f"model horizon {args.model_horizon}, {len(prompts)} prompts"
     )
-    print(f"{'rho':>6}  {header}    mean")
+    print(f"{'rho':>6}  {header}    mean  {'verifier fwd.':>13}")
     for rho in sorted(table):
         per_pass = table[rho]
         cells = "  ".join(
-            f"{per_pass.get(index, float('nan')):6.2f}" for index in passes
+            f"{per_pass[index]['tokens_per_second']:6.2f}" for index in passes
         )
-        mean = sum(per_pass.values()) / len(per_pass)
-        print(f"{rho:6.2f}  {cells}  {mean:6.2f}")
-    best = max(table, key=lambda rho: sum(table[rho].values()) / len(table[rho]))
+        mean = sum(result["tokens_per_second"] for result in per_pass.values()) / len(
+            per_pass
+        )
+        verifier_forwards = sum(
+            result["verifier_forwards"] for result in per_pass.values()
+        ) / len(per_pass)
+        print(f"{rho:6.2f}  {cells}  {mean:6.2f}  {verifier_forwards:13,.0f}")
+    best = max(
+        table,
+        key=lambda rho: (
+            sum(result["tokens_per_second"] for result in table[rho].values())
+            / len(table[rho])
+        ),
+    )
     print(f"\nBest mean throughput at rho = {best:.2f}")
     print(f"Saved {args.output}")
 
@@ -261,7 +277,7 @@ if __name__ == "__main__":
         type=float,
         default=[1.00, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 1.07, 1.08, 1.09],
     )
-    parser.add_argument("--threshold", type=float, default=0.65)
+    parser.add_argument("--threshold", type=float, default=0.60)
     parser.add_argument("--block-size", type=int, default=4)
     parser.add_argument(
         "--dataset", choices=["humaneval", "gsm8k"], default="humaneval"

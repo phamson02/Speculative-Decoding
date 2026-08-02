@@ -194,14 +194,9 @@ def main() -> None:
     target.eval()
     drafter.eval()
     verifier, checkpoint = load_verifier(args.verifier, drafter, "flex_fa4")
-    args.max_window = block_aligned_horizon(
-        checkpoint["max_gamma"], args.block_size
-    )
+    args.max_window = block_aligned_horizon(checkpoint["max_gamma"], args.block_size)
     span = (
-        max(len(ids) for _, ids in prompts)
-        + args.max_new_tokens
-        + args.max_window
-        + 1
+        max(len(ids) for _, ids in prompts) + args.max_new_tokens + args.max_window + 1
     )
     assert span <= STATIC_CACHE_LEN, (
         f"{span} tokens exceed the static cache capacity {STATIC_CACHE_LEN}"

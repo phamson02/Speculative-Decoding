@@ -16,6 +16,7 @@ from utils import (
     StreamPrinter,
     compiled_forward,
     extract_last_number,
+    set_cache_length,
     static_cache,
 )
 
@@ -114,15 +115,8 @@ def speculative_generate(
         # Leave the last committed token pending for the next forward.
         drafter_len = min(drafter_len, len(seq) - 1)
         target_len = min(target_len, len(seq) - 1)
-        # Rewind the caches to the last committed token
-        if use_compile:
-            for layer in drafter_cache.layers:
-                layer.cumulative_length.fill_(drafter_len)
-            for layer in target_cache.layers:
-                layer.cumulative_length.fill_(target_len)
-        else:
-            drafter_cache.crop(drafter_len)
-            target_cache.crop(target_len)
+        set_cache_length(drafter_cache, drafter_len)
+        set_cache_length(target_cache, target_len)
 
     return seq[prompt_len:], drafts_accepted / drafts_proposed
 

@@ -70,16 +70,15 @@ def main():
         baseline_seconds = 0.0
         for input_ids in tqdm(prompts, desc=f"{mode} baseline"):
             output, elapsed = timed_generate(
-                lambda start_timer,
-                ids=input_ids,
-                target=target,
-                use_compile=use_compile: autoregressive_generate(
-                    target,
-                    ids,
-                    stop_token_id,
-                    args.max_new_tokens,
-                    use_compile=use_compile,
-                    on_prefill_done=start_timer,
+                lambda start_timer, ids=input_ids, target=target, use_compile=use_compile: (
+                    autoregressive_generate(
+                        target,
+                        ids,
+                        stop_token_id,
+                        args.max_new_tokens,
+                        use_compile=use_compile,
+                        on_prefill_done=start_timer,
+                    )
                 )
             )
             baseline_tokens += len(output)
@@ -91,7 +90,7 @@ def main():
                 "gamma": "baseline",
                 "num_prompts": len(prompts),
                 "num_tokens": baseline_tokens,
-                    "decode_seconds": baseline_seconds,
+                "decode_seconds": baseline_seconds,
                 "tokens_per_second": baseline_tps,
                 "speedup": 1.0,
                 "acceptance_rate": "",
@@ -118,20 +117,17 @@ def main():
             acceptance_rates = []
             for input_ids in tqdm(prompts, desc=f"{mode} gamma={gamma}"):
                 (output, acceptance), elapsed = timed_generate(
-                    lambda start_timer,
-                    ids=input_ids,
-                    drafter=drafter,
-                    target=target,
-                    gamma=gamma,
-                    use_compile=use_compile: speculative_generate(
-                        drafter,
-                        target,
-                        ids,
-                        stop_token_id,
-                        args.max_new_tokens,
-                        gamma,
-                        use_compile=use_compile,
-                        on_prefill_done=start_timer,
+                    lambda start_timer, ids=input_ids, drafter=drafter, target=target, gamma=gamma, use_compile=use_compile: (
+                        speculative_generate(
+                            drafter,
+                            target,
+                            ids,
+                            stop_token_id,
+                            args.max_new_tokens,
+                            gamma,
+                            use_compile=use_compile,
+                            on_prefill_done=start_timer,
+                        )
                     )
                 )
                 total_tokens += len(output)
